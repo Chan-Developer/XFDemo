@@ -171,8 +171,22 @@ def test_pipeline_applies_evidence_gate_after_legacy_report_rules(monkeypatch, f
     assert "结论：无法判断" in state["report"]
     assert "指针清晰位于绿色区域" not in state["report"]
     assert state["trace"]["stages"][-1]["name"] == "image_evidence_gate"
-    if not first_available:
-        agent.judge_model.invoke.assert_not_called()
+    agent.judge_model.invoke.assert_not_called()
+    agent.model.invoke.assert_called_once()
+
+
+def test_unrelated_empty_area_cannot_prove_missing_water_gun():
+    data = review(obs=[observation(text="水枪支架位于箱内"),
+                       observation(id="e2", text="箱底储物格为空", kind="absence", coverage_complete=True)],
+                  checks=[check(MISSING, evidence_ids=["e1", "e2"], coverage_complete=True)])
+    assert validate_evidence(data, [MISSING], {})["verdict"] == "无法判断"
+
+
+def test_readable_nameplate_cannot_verify_pressure():
+    data = review(obs=[observation(text="压力表外圈可见"),
+                       observation(id="e2", text="铭牌标示型号", kind="reading", readable=True)],
+                  checks=[check(PRESSURE, state="refuted", evidence_ids=["e1", "e2"], readable=True)])
+    assert validate_evidence(data, [PRESSURE], {"imageWidth":1000,"imageHeight":1000})["verdict"] == "无法判断"
 
 
 def test_conflict_checks_only_the_selected_subject_region():

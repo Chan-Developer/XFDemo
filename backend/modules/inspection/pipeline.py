@@ -221,7 +221,7 @@ class InspectionAgent:
                     emit_progress(progress_callback, stage="analysis", status="complete", label="组件核对完成")
                     return {**prepared, "inspection_type": intent.inspection_type,
                             "inspection_name": intent.display_name, "task": "detection_only",
-                            "raw_report": report, "structured_report": report, "report": report,
+                            "raw_report": report, "structured_report": structured, "report": report,
                             "usage": usage, "yolo": raw,
                             "trace": {"version": "image-evidence-v4", "inspectionType": intent.inspection_type,
                                       "inspectionName": intent.display_name, "stages": stages,
@@ -390,6 +390,17 @@ class InspectionAgent:
         )
         final_report = raw_report
         usage = merge_usage(route_review_usage, first.usage)
+        # Unified routing has already fixed the scope. Legacy specialist rewrites
+        # only changed a draft that the independent image reviewer never reads.
+        if "unifiedResult" in route_meta and route_task in {
+            "appearance", "internal_components", "fire_extinguisher", "outdoor_hydrant"
+        }:
+            prepared["task"] = route_task
+            emit_progress(progress_callback, stage="review", status="running", label="正在核验原图证据")
+            return self._finish_grounded_report(
+                prepared, branch, route_meta, yolo_result, raw_report, raw_report,
+                expected_scope, stages, usage, pipeline_started, progress_callback,
+            )
         reviewed_text = ""
 
         # YOLO chooses the indoor branch, while the established indoor flow

@@ -111,9 +111,12 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict) -> dict:
         state = row.get("state")
         valid = bool(linked) and len(linked) == len(refs) and isinstance(state, str) and state in {"supported", "refuted"}
         terms = TARGET_TERMS.get(label, ())
-        valid = valid and any(all(any(term in o["text"] for term in group) for group in terms) for o in linked)
+        # A reading or empty region for a different component cannot qualify
+        # an otherwise unrelated visual observation in the same list of refs.
+        relevant = [o for o in linked if all(any(term in o["text"] for term in group) for group in terms)]
+        valid = valid and bool(relevant)
         if state == "supported" and ("缺失" in label or "无消防" in label or "无箱体" in label or "数量不足" in label):
-            valid = valid and row.get("coverage_complete") is True and any(o["kind"] == "absence" for o in linked)
+            valid = valid and row.get("coverage_complete") is True and any(o["kind"] == "absence" for o in relevant)
         if label == "灭火器压力指示异常":
             valid = valid and row.get("readable") is True and any(o["kind"] == "reading" and o["readable"] for o in linked)
             # A tiny original dial cannot become readable by enlarging a crop.
@@ -121,12 +124,12 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict) -> dict:
             valid = valid and any(
                 (o["bbox"][2] - o["bbox"][0]) * width >= 32
                 and (o["bbox"][3] - o["bbox"][1]) * height >= 32
-                for o in linked if o["kind"] == "reading"
+                for o in relevant if o["kind"] == "reading"
             )
         if label == "灭火器压力指示器不可辨" and state == "supported":
             valid = False  # Insufficient evidence is not a confirmed equipment defect.
         checks[label] = {"label": label, "state": state if valid else "uncertain",
-                         "evidence_ids": [o["id"] for o in linked] if valid else []}
+                         "evidence_ids": [o["id"] for o in relevant] if valid else []}
     for label in allowed:
         if label not in checks or label in duplicate_checks:
             checks[label] = {"label": label, "state": "uncertain", "evidence_ids": []}
@@ -194,7 +197,8 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
         f"需要核验的标签为：{allowed}。每个标签都输出一个check，"
         "supported表示异常成立，refuted表示图像明确排除该异常，uncertain表示无法判断。"
         "supported/refuted必须引用实际支持该项判断的observation id，不得借用无关位置或否定句作异常依据。"
-        "若只做组件描述，checks为空。最多4条核心观察，每条不超过50字。"
+        f"若只做组件描述，checks为空。最多{max(4,len(allowed)+1)}条观察，每条不超过50字。"
+        "按当前允许检查项逐项查找直接证据；可见的正常状态也要记录，不为凑条数编造观察。"
         "不描述材质、内部结构、型号、认证、无关背景，也不猜测两个设备之间的连线关系。"
         "主体以确认区域为准，避免把旁边的照明灯作为探测器。"
         f"主体确认区域（原图归一化坐标）：{detections.get('subjectBox')}。"
