@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from backend.modules.inspection.facility_checks import EXTENDED_TERMS, EXTENDED_TYPES, STATE_CUES
 from backend.modules.inspection.image_evidence import image_review_content, normalized_box
 from backend.modules.inspection.labels import APPEARANCE_LABELS, BRANCH_LABELS, INTERNAL_LABELS
 from backend.modules.inspection.parser import extract_json_object, labels_from_report
@@ -16,6 +17,7 @@ from backend.modules.inspection.parser import extract_json_object, labels_from_r
 # Require the cited observation to actually concern the checked component.
 # In particular, a hose reel's soft tube is not evidence of a fire hose.
 TARGET_TERMS = {
+    **EXTENDED_TERMS,
     "室内消火栓手轮缺失": (("手轮",),),
     "室内消火栓栓口方向错误": (("栓口", "接口", "出水口"), ("方向", "朝向")),
     "室内消火栓无消防水带": (("水带",),),
@@ -114,9 +116,21 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict) -> dict:
         # A reading or empty region for a different component cannot qualify
         # an otherwise unrelated visual observation in the same list of refs.
         relevant = [o for o in linked if all(any(term in o["text"] for term in group) for group in terms)]
+        if label in STATE_CUES:
+            anomaly, normal = STATE_CUES[label]
+            def matches_state(text):
+                if state == "supported":
+                    return (re.search(anomaly, text) and not re.search(normal, text)
+                            and not re.search(r"(?:未见|没有|未发现|无明显|未被|并非|不是|疑似|可能|无法确认|未发生|无|未)[^，。；]{0,4}(?:" + anomaly + ")", text))
+                return re.search(normal, text) and not re.search(anomaly, re.sub(normal, "", text))
+            relevant = [o for o in relevant if matches_state(o["text"])]
         valid = valid and bool(relevant)
         if state == "supported" and ("缺失" in label or "无消防" in label or "无箱体" in label or "数量不足" in label):
             valid = valid and row.get("coverage_complete") is True and any(o["kind"] == "absence" for o in relevant)
+        if label in {"报警设备面板明确显示停用", "消防泵控制柜处于手动状态"}:
+            valid = valid and any(o["kind"] == "reading" and o["readable"] for o in relevant)
+        if label in {"疏散通道被占用堵塞", "水泵接合器操作区域被遮挡", "水泵接合器现场标志缺失"}:
+            valid = valid and data.get("capture_context") == "onsite"
         if label == "灭火器压力指示异常":
             valid = valid and row.get("readable") is True and any(o["kind"] == "reading" and o["readable"] for o in linked)
             # A tiny original dial cannot become readable by enlarging a crop.
@@ -210,6 +224,12 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
         '"evidence_ids":["e1"],"readable":false,"coverage_complete":false}],'
         '"scope_complete":false,"capture_context":"onsite|product|unknown"}。scope_complete仅在本次检查范围全部可清楚核验时为true。'
     )
+    if branch in EXTENDED_TYPES:
+        prompt += ("本次为照片可见专项，不是整机功能认证。支持异常必须有正向事实，排除异常必须有明确相反事实；"
+                   "局部可见不能证明整个设施正常。停用须读取明确状态文字，黑屏、暗灯不等于停用。"
+                   "手动档仅在明确为需要自动值守的在用泵柜时计异常；检修、工况不明则uncertain。"
+                   "阀门只凭清楚可辨且与该阀型对应的位置标识判断，不能根据手轮角度猜开关。"
+                   "产品照片、仅见局部及不适用的专项不能判为已排除。")
     usage, error, retry_count, excerpt = {}, "", 0, ""
     try:
         messages = [{"role": "user", "content": image_review_content(image, prompt, detections)}]

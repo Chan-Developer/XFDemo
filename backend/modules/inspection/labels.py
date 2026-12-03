@@ -1,3 +1,5 @@
+from backend.modules.inspection.facility_checks import EXTENDED_LABELS
+
 INTERNAL_LABELS = [
     "室内消火栓手轮缺失",
     "室内消火栓栓口方向错误",
@@ -40,13 +42,16 @@ FIRE_EXTINGUISHER_LABELS = [
     "灭火器被遮挡或取用受限",
 ]
 
-ALLOWED_LABELS = INTERNAL_LABELS + APPEARANCE_LABELS + OUTDOOR_HYDRANT_LABELS + FIRE_EXTINGUISHER_LABELS
+
 BRANCH_LABELS = {
+    **EXTENDED_LABELS,
     "indoor_hydrant": INTERNAL_LABELS + APPEARANCE_LABELS,
     "outdoor_hydrant": OUTDOOR_HYDRANT_LABELS,
     "fire_extinguisher": FIRE_EXTINGUISHER_LABELS,
 }
 
+
+ALLOWED_LABELS = [label for labels in BRANCH_LABELS.values() for label in labels]
 
 LABEL_ALIASES = {
     "供水管折弯严重": "消防软管卷盘供水管道折弯严重",

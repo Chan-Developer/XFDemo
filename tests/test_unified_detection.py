@@ -6,7 +6,7 @@ from backend.infrastructure.vision.unified import canonical_name, project_result
 from backend.modules.inspection.router import resolve_yolo_route
 from backend.modules.inspection.pipeline import _probe_for_intent
 from backend.modules.inspection.messages import build_messages, build_outlet_direction_verify_messages
-from backend.modules.inspection.intent import build_intent_messages, parse_intent_output, DETECTION_ONLY_TYPES
+from backend.modules.inspection.intent import build_intent_messages, parse_intent_output, EXTENDED_TYPES
 from backend.modules.inspection.yolo_context import yolo_presence_veto_labels
 from backend.modules.history.report_document import parse_report_document, render_report_document
 from backend.modules.inspection.component_report import describe_components
@@ -68,7 +68,7 @@ class UnifiedTests(unittest.TestCase):
 
     def test_new_facilities_are_recognized_only_in_unified_mode(self):
         import json
-        for branch in DETECTION_ONLY_TYPES:
+        for branch in EXTENDED_TYPES:
             output = json.dumps({"inspection_type": branch, "confidence": 0.9})
             with patch.dict(os.environ, {"YOLO_MODE": "unified"}):
                 self.assertEqual(parse_intent_output(output).inspection_type, branch)

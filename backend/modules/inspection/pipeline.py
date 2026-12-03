@@ -5,7 +5,7 @@ from typing import Any, Callable
 from backend.infrastructure.ai.model_client import create_model_client
 from backend.infrastructure.vision.yolo_detector import run_yolo_detection
 from backend.infrastructure.vision.unified import project_result
-from backend.modules.inspection.intent import DETECTION_ONLY_TYPES
+from backend.modules.inspection.facility_checks import EXTENDED_TYPES
 from backend.modules.inspection.evidence_gate import review_image_evidence
 from backend.modules.inspection.messages import (
     apply_bend_review,
@@ -203,29 +203,31 @@ class InspectionAgent:
             if reviewed_intent.inspection_type != "unknown":
                 route_meta["subjectBox"] = review_meta.get("grounding", {}).get("bbox")
                 intent = reviewed_intent
-                if intent.inspection_type in DETECTION_ONLY_TYPES:
+                if intent.inspection_type in EXTENDED_TYPES:
                     raw = route_meta["unifiedResult"]
                     emit_progress(progress_callback, stage="route_review", status="complete", label=f"已确认{intent.display_name}")
-                    emit_progress(progress_callback, stage="analysis", status="running", label="正在核对可见组件")
+                    emit_progress(progress_callback, stage="analysis", status="running", label="正在核验设施专项")
                     description_started = time.perf_counter()
                     structured, report, evidence_review, description_usage = review_image_evidence(
                         self.evidence_model, image, intent.inspection_type, intent.display_name,
-                        "", {**raw, "subjectBox": route_meta.get("subjectBox")}, observation_only=True,
+                        "", {**raw, "subjectBox": route_meta.get("subjectBox")},
                     )
                     usage = {key: route_review_usage.get(key, 0) + description_usage.get(key, 0)
                              for key in set(route_review_usage) | set(description_usage)}
-                    stages.append(trace_stage("component_description", "组件观察描述", description_started,
+                    stages.append(trace_stage("facility_review", "设施专项核验", description_started,
                                               usage=description_usage, output=report,
                                               status="warn" if evidence_review["error"] or not evidence_review["observations"] else "ok",
                                               evidenceReview=evidence_review))
-                    emit_progress(progress_callback, stage="analysis", status="complete", label="组件核对完成")
+                    emit_progress(progress_callback, stage="analysis", status="complete", label="设施专项核验完成")
                     return {**prepared, "inspection_type": intent.inspection_type,
-                            "inspection_name": intent.display_name, "task": "detection_only",
+                            "inspection_name": intent.display_name, "task": "facility_checks",
                             "raw_report": report, "structured_report": structured, "report": report,
                             "usage": usage, "yolo": raw,
                             "trace": {"version": "image-evidence-v4", "inspectionType": intent.inspection_type,
                                       "inspectionName": intent.display_name, "stages": stages,
-                                      "detectionOnly": True, "weights": raw.get("weights")}}
+                                      "summary": {"final": {"scope": intent.display_name, "verdict": evidence_review["verdict"],
+                                                            "labels": evidence_review["labels"]}},
+                                      "weights": raw.get("weights")}}
                 yolo_result, reviewed_task = _probe_for_intent(
                     route_meta,
                     intent.inspection_type,

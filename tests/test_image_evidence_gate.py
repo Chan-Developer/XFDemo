@@ -10,6 +10,7 @@ from PIL import Image
 from backend.modules.inspection.evidence_gate import render_evidence, review_image_evidence, validate_evidence
 from backend.modules.inspection.image_evidence import image_review_content, normalized_box, conflicting_facility_evidence
 from backend.modules.inspection.intent import resolve_intent
+from backend.modules.inspection.facility_checks import EXTENDED_TYPES, EXTENDED_LABELS, STATE_CUES
 from backend.modules.inspection.output_formatter import format_public_report
 
 
@@ -245,6 +246,47 @@ def test_soft_hose_is_not_evidence_that_fire_hose_is_present():
 def test_unrelated_observation_cannot_support_an_anomaly():
     data = review(obs=[observation(text="墙上贴有操作说明")])
     assert validate_evidence(data, [RUST], {})["labels"] == []
+
+
+@pytest.mark.parametrize("branch", EXTENDED_TYPES)
+def test_extended_facility_enters_assessment_not_description(branch, monkeypatch):
+    from backend.modules.inspection import pipeline
+    from backend.modules.inspection.intent import IntentResult
+    raw = {"enabled": True, "detections": []}
+    monkeypatch.setattr(pipeline, "resolve_yolo_route", lambda *a, **kw: (
+        IntentResult("unknown", 0, "unknown", "", "unified_yolo"), raw,
+        {"unifiedResult": raw, "probes": []}))
+    monkeypatch.setattr(pipeline, "resolve_intent", lambda *a, **kw: (
+        IntentResult(branch, 0.95, "facility_checks", "已确认主体", "qwen_vl"), {"usage": {}}))
+    agent = object.__new__(pipeline.InspectionAgent)
+    agent.evidence_model = Mock()
+    agent.evidence_model.invoke.return_value = SimpleNamespace(content="{}", usage={})
+    state = agent.invoke({"image": "data:image/jpeg;base64,test"})
+    assert state["task"] == "facility_checks"
+    assert state["report"].startswith("一、检测结论：无法判断")
+    assert "未开展合规判定" not in state["report"]
+    evidence = state["trace"]["stages"][-1]["evidenceReview"]
+    assert set(evidence["uncertain"]) == set(EXTENDED_LABELS[branch])
+    assert all(label in STATE_CUES for label in EXTENDED_LABELS[branch])
+
+
+@pytest.mark.parametrize("text,state,verdict", [
+    ("喷头感温元件被塑料膜包裹", "supported", "不合规"),
+    ("喷头感温元件裸露，无包裹", "refuted", "合规"),
+    ("喷头感温元件裸露，无包裹", "supported", "无法判断"),
+    ("喷头被塑料膜包裹", "refuted", "无法判断"),
+])
+def test_sprinkler_checks_observation_polarity(text, state, verdict):
+    label, = EXTENDED_LABELS["sprinkler"]
+    data = review(obs=[observation(text=text)], checks=[check(label,state=state)])
+    assert validate_evidence(data, [label], {})["verdict"] == verdict
+
+
+def test_foliage_at_base_does_not_prove_obstructed_operation():
+    label = "水泵接合器操作区域被遮挡"
+    data = review(obs=[observation(text="接合器底部与侧面被绿叶部分遮挡")],
+                  checks=[check(label)], capture_context="onsite")
+    assert validate_evidence(data, [label], {})["verdict"] == "无法判断"
 
 
 @pytest.mark.parametrize("context", ["product", "unknown", None])
