@@ -91,7 +91,7 @@ def image_review_content(image: str, prompt: str, result: dict | None = None) ->
     except (ValueError, OSError, Image.DecompressionBombError):
         return parts
     # Small identity/reading regions receive priority. Crops never invent resolution.
-    priority = ("压力指示器", "铭牌", "状态转换开关", "点型火灾探测器", "消防水枪", "控制柜", "接合器/本体")
+    priority = ("压力指示器", "铭牌", "状态转换开关", "点型火灾探测器", "洒水喷头/", "消防水枪", "控制柜", "接合器/本体")
     selected = sorted(regions, key=lambda item: not any(term in item["name"] for term in priority))[:6]
     width, height = original.size
     for item in selected:

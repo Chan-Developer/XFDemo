@@ -117,7 +117,11 @@ def build_intent_messages(query: str, image: str | None, detections: dict | None
             "且有防火门标识或其他清晰防火门证据的图片；门处于开启状态也不改变设备类别。"
             "普通门不能仅凭门扇或安全出口标志认定为防火门。"
             "sprinkler适用于喷头特写或以喷头为明确主体的图片；"
-            "仅当整体通道是主体、多个设备只是环境中的小部分时选择evacuation_passage。"
+            "区分拍摄地点和检查对象：仰拍顶棚、画面没有可评估的地面通行带时，"
+            "走廊只是背景。若原图或局部可辨认溅水盘、喷头支架等特征，"
+            "即使很小也可选sprinkler，并仅圈出可辨认的那一个喷头。"
+            "若画面明确展示通行路径及其空间，喷头只是背景，则选evacuation_passage；"
+            "不能只凭顶棚上的点状物或YOLO标签改判喷头。"
             "透明箱门关闭仍是appearance，打开才是internal_components，不因看见内部组件改变开闭状态。"
             "多种主体无法确定或无关图片返回unknown，不要强行归入消火栓或灭火器。\n"
             '只输出JSON：{"inspection_type":"上述合法值", "confidence":0.0, '
@@ -126,7 +130,7 @@ def build_intent_messages(query: str, image: str | None, detections: dict | None
         )
         prompt += (
             '\n另外必须输出 identity_status（confirmed或uncertain）、evidence_bbox '
-            '（主体在原图中的[x1,y1,x2,y2]归一化坐标，不能使用裁剪图坐标），'
+            '（主体在原图中的[x1,y1,x2,y2]归一化坐标，均须在0到1之间，禁止像素值、千分位或裁剪图坐标），'
             '以及 distinguishing_evidence（实际可见的区分依据）。'
             '接合器/室外消火栓、泵控制柜/报警控制器必须说明为何排除另一类型；'
             '不能区分则identity_status=uncertain并返回unknown。候选框标签只是提示，'

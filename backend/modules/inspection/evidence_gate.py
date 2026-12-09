@@ -119,10 +119,14 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict) -> dict:
         if label in STATE_CUES:
             anomaly, normal = STATE_CUES[label]
             def matches_state(text):
+                if re.search(r"无法(?:确认|判断|辨认)|不能确定|不清楚|是否|可能|疑似", text):
+                    return False
                 if state == "supported":
                     return (re.search(anomaly, text) and not re.search(normal, text)
                             and not re.search(r"(?:未见|没有|未发现|无明显|未被|并非|不是|疑似|可能|无法确认|未发生|无|未)[^，。；]{0,4}(?:" + anomaly + ")", text))
-                return re.search(normal, text) and not re.search(anomaly, re.sub(normal, "", text))
+                negated_normal = r"(?:不|未|并非|没有|难以|无法)(?:完全|明显|清晰)?(?:" + normal + ")"
+                return (re.search(normal, text) and not re.search(negated_normal, text)
+                        and not re.search(anomaly, re.sub(normal, "", text)))
             relevant = [o for o in relevant if matches_state(o["text"])]
         valid = valid and bool(relevant)
         if state == "supported" and ("缺失" in label or "无消防" in label or "无箱体" in label or "数量不足" in label):

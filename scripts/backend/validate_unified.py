@@ -68,7 +68,8 @@ def validate_public(base_url):
             saved = session.get(base_url + '/api/history/inspections/' + record['id'] + '/revisions', timeout=15)
             saved.raise_for_status()
             if branch in ('fire_door', 'water_pump_connector'):
-                assert record['modelReportDocument']['verdict'] == 'not_assessed'
+                assert record['modelReportDocument']['verdict'] in {'qualified', 'unqualified', 'unknown'}
+                assert any(stage.get('name') == 'facility_review' for stage in done['trace']['stages'])
             rows.append({'branch': branch, 'passed': True, 'seconds': round(time.monotonic() - started, 2),
                          'report': done['response'], 'historyId': record['id'], 'imageEndpoints': 'passed'})
             Path(os.environ['VALIDATION_OUTPUT']).write_text(json.dumps(rows, ensure_ascii=False, indent=2))

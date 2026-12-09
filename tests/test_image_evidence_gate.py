@@ -132,6 +132,20 @@ def test_image_crops_keep_original_and_do_not_enlarge_tiny_details():
     assert crop.width < 50 and crop.height < 50
 
 
+def test_sprinkler_crop_survives_crowded_scene_without_extra_images():
+    buffer = io.BytesIO()
+    Image.new("RGB", (300, 200)).save(buffer, format="PNG")
+    image = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+    def region(name, score):
+        return {"className": name, "confidence": score, "bboxNorm": [0.2, 0.3, 0.24, 0.35]}
+    result = {"detections": [region(f"管道部件{i}", 0.9) for i in range(8)]
+              + [region("湿式自动喷水灭火系统/洒水喷头/下垂型喷头", 0.65)]}
+    parts = image_review_content(image, "", result)
+    crop_labels = [p["text"] for p in parts if p.get("text", "").startswith("局部候选")]
+    assert len(crop_labels) == 6
+    assert "洒水喷头/" in crop_labels[0]
+
+
 @pytest.mark.parametrize("branch", ["water_pump_connector", "water_supply"])
 def test_grounded_route_accepts_specific_equipment_and_preserves_anchor(monkeypatch, branch):
     monkeypatch.setenv("YOLO_MODE", "unified")
@@ -286,6 +300,17 @@ def test_foliage_at_base_does_not_prove_obstructed_operation():
     label = "水泵接合器操作区域被遮挡"
     data = review(obs=[observation(text="接合器底部与侧面被绿叶部分遮挡")],
                   checks=[check(label)], capture_context="onsite")
+    assert validate_evidence(data, [label], {})["verdict"] == "无法判断"
+
+
+@pytest.mark.parametrize("text,state", [
+    ("通道远端无法确认是否畅通", "refuted"),
+    ("通道不畅通", "refuted"),
+    ("通道可能被杂物占用", "supported"),
+])
+def test_uncertain_or_negated_cue_does_not_establish_passage_verdict(text, state):
+    label = "疏散通道被占用堵塞"
+    data = review(obs=[observation(text=text)], checks=[check(label, state=state)], capture_context="onsite")
     assert validate_evidence(data, [label], {})["verdict"] == "无法判断"
 
 
