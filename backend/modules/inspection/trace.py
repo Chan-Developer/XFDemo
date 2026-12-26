@@ -46,12 +46,15 @@ def usage_throughput(usage: dict[str, Any] | None, duration_ms: int) -> dict[str
 
 def build_trace_summary(raw_report: str, final_report: str, yolo_result: dict[str, Any] | None, stages: list[dict[str, Any]]) -> dict[str, Any]:
     first = report_fields_for_trace(raw_report)
+    if any(stage.get("draftSkipped") for stage in stages):
+        first["skipped"] = True
     final = report_fields_for_trace(final_report)
     yolo_labels = yolo_labels_for_trace(yolo_result)
     first_labels = first.get("labels") or []
     final_labels = final.get("labels") or []
     issues: list[dict[str, Any]] = []
-    if first.get("verdict") != final.get("verdict") or set(first_labels) != set(final_labels):
+    if raw_report and not first.get("skipped") and (
+            first.get("verdict") != final.get("verdict") or set(first_labels) != set(final_labels)):
         issues.append({"type": "qwen_corrected", "title": "QwenVL \u521d\u68c0\u88ab\u4e8c\u6b21\u590d\u6838\u4fee\u6b63", "detail": "\u521d\u68c0\u7ed3\u8bba\u6216\u6807\u7b7e\u4e0e\u6700\u7ec8\u590d\u6838\u7ed3\u679c\u4e0d\u4e00\u81f4\u3002"})
     final_internal_labels = [label for label in final_labels if label in INTERNAL_LABELS]
     if yolo_labels:

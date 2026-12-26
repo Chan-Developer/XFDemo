@@ -198,10 +198,14 @@ def test_pipeline_applies_evidence_gate_after_legacy_report_rules(monkeypatch, f
     if local_review:
         agent.model.invoke.assert_not_called()
         assert state["raw_report"] == ""
+        summary = state["trace"]["summary"]
+        assert summary["first"]["skipped"] is True
+        assert not any(issue["type"] == "qwen_corrected" for issue in summary["issues"])
         assert not any(s["name"] == "qwen_first" for s in state["trace"]["stages"])
         assert state["yolo"] == raw
     else:
         agent.model.invoke.assert_called_once()
+        assert any(issue["type"] == "qwen_corrected" for issue in state["trace"]["summary"]["issues"])
 
 
 @pytest.mark.parametrize("text,complete,width,expected", [
