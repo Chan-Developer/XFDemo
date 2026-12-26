@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import BoundedSemaphore
+from time import perf_counter
 from typing import Any
 
 from backend.modules.inspection.availability import LOCAL, ComponentError, invoke_required
@@ -153,13 +156,23 @@ def _presence_reference(label, observations, regions):
     return None
 
 
+ONSITE_ONLY = {
+    WIRING, "疏散通道被占用堵塞", "水泵接合器操作区域被遮挡", "水泵接合器现场标志缺失",
+    "灭火器被遮挡或取用受限", "室外消火栓被遮挡或圈占", "室内消火栓箱体或箱门被物品遮挡",
+    *SUPPLY_RULES,
+}
+
+
 def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=()) -> dict:
     data = data if isinstance(data, dict) else {}
     primary = normalized_box(detections.get("subjectBox"))
     anchors = detections.get("checkAnchors", {})
     candidates = [r for r in candidate_regions(detections) if r["confidence"] >= 0.65]
-    limits = {label: limit for label in allowed if
-              (limit := _small_detail_limit([label], detections, anchors.get(label, primary)))}
+    limits = {}
+    for label in allowed:
+        limit = _small_detail_limit([label], detections, anchors.get(label, primary))
+        if limit:
+            limits[label] = limit
     observations, rejected, seen = {}, [], set()
     rows = data.get("observations")
     for row in (rows if isinstance(rows, list) else [])[:16]:
@@ -242,7 +255,7 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
         if anchor and label in {COVER, MOUNT, SPRINKLER, PRESSURE, PANEL, PIN, WIRING}:
             relevant = [o for o in relevant if same_subject(o["bbox"], anchor)]
         if label == WIRING:
-            valid = valid and data.get("capture_context") == "onsite" and bool(anchor)
+            valid = valid and bool(anchor)
         if label == PIN and state == "supported":
             valid = valid and bool(anchor) and any(
                 min((o["bbox"][2]-o["bbox"][0]) * detections.get("imageWidth", 0),
@@ -254,7 +267,6 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
         relevant = _linked_details(label, state, relevant, regions, detections)
         if label in SUPPLY_RULES:
             relevant = grounded_supply(label, state, relevant, detections.get("supplyRegions", []))
-            valid = valid and data.get("capture_context") == "onsite"
         if label in {SPRINKLER, COVER, MOUNT} and detections.get("imageWidth") and detections.get("imageHeight"):
             # 局部特写放大后并不会增加原始像素。
             relevant = [o for o in relevant
@@ -270,8 +282,7 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
             valid = valid and row.get("coverage_complete") is True and any(o["kind"] == "absence" for o in relevant)
         if label in {PANEL, "消防泵控制柜处于手动状态"}:
             valid = valid and any(o["kind"] == "reading" and o["readable"] for o in relevant)
-        if label in {"疏散通道被占用堵塞", "水泵接合器操作区域被遮挡", "水泵接合器现场标志缺失",
-                     "灭火器被遮挡或取用受限", "室外消火栓被遮挡或圈占", "室内消火栓箱体或箱门被物品遮挡"}:
+        if label in ONSITE_ONLY:
             valid = valid and data.get("capture_context") == "onsite"
         if label == PRESSURE:
             valid = valid and row.get("readable") is True and any(o["kind"] == "reading" and o["readable"] for o in linked)
@@ -334,13 +345,22 @@ def _resolve_gaps(model, image, branch, scope, review, detections, usage, covera
             check.update(state="uncertain", evidence_ids=[])
     if first_damage:
         _conclude(review, coverage)
-    pending = review["uncertain"]
+    # 补核沿用同一张原图和首轮现场属性。不可改变的约束不再耗费一次推理，仍保留未决状态。
+    skipped = {}
+    for label in review["uncertain"]:
+        if label in review.get("detailLimits", {}):
+            skipped[label] = "insufficient_original_detail_pixels"
+        elif label in ONSITE_ONLY and review["captureContext"] != "onsite":
+            skipped[label] = "onsite_context_not_confirmed"
+    pending = [label for label in review["uncertain"] if label not in skipped]
+    trace = review["followUp"] = {"requested": pending, "skipped": skipped, "resolved": [], "conflicts": []}
+    if not pending:
+        return
     items = [item for item in review["checkPlan"]["items"] if item["label"] in pending]
     data, extra = review_gaps(model, image, scope, branch, items, detections)
     for key, value in (extra or {}).items():
         if isinstance(value, (int, float)):
             usage[key] = usage.get(key, 0) + value
-    trace = review["followUp"] = {"requested": pending, "resolved": [], "conflicts": []}
     if first_damage:
         trace["initialDamageIds"] = [o["id"] for group in first_damage.values() for o in group]
     if data is None:
@@ -419,19 +439,42 @@ def _verify_dials(model, image, review, detections, usage):
         check["evidence_ids"] = [o["id"] for o in facts if o["id"] in verified]
 
 
+_extra_slot = BoundedSemaphore(1)
+
+
+@contextmanager
+def _prefetch_states(enabled, model, image, detections):
+    """同一后端进程最多追加一条并行请求；有其他任务占用时改走原来的串行读数。"""
+    if not enabled or not _extra_slot.acquire(blocking=False):
+        yield None
+        return
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            yield executor.submit(read_states, model, image, detections)
+    finally:
+        _extra_slot.release()
+
+
+def _elapsed_ms(start):
+    return round((perf_counter() - start) * 1000)
+
+
 def review_image_evidence(model: Any, image: str, branch: str, scope: str,
                           draft: str, detections: dict, observation_only: bool = False,
                           *, detail_model: Any = None, parallel_states=False, secondary=None) -> tuple[str, str, dict, dict]:
-    inventory_usage = {}
+    started = perf_counter()
+    inventory_usage, timing = {}, {}
     if branch == "water_supply" and not observation_only:
         # 泵房与泵柜共用一个大类。先在原图确认可见部位，不能直接下发整类问题。
         discovery = invoke_required(model, [{"role": "user", "content": image_review_content(image, INVENTORY)}])
         regions = supply_regions(extract_json_object(discovery.content))
         detections = {**detections, "supplyRegions": regions}
         inventory_usage = discovery.usage or {}
+        timing["inventory"] = _elapsed_ms(started)
         if not regions:
             review = validate_evidence({}, [], detections)
-            review.update(checkPlan={"branch": branch, "scope": scope, "items": []}, supplyRegions=[])
+            review.update(checkPlan={"branch": branch, "scope": scope, "items": []},
+                          supplyRegions=[], timingMs=timing)
             structured, public = render_evidence(review, scope)
             return structured, public, review, inventory_usage
     detections = inspection_focus(detections, branch)
@@ -446,16 +489,49 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
         plan.extend({**item, "subjectBox": box} for item in extra)
     # 状态由独立读数判定，不允许通用外观检查借用挂牌或按钮文字。
     items = [item for item in plan if item["label"] not in STATE_PARTS]
-    # 每次最多额外一条请求；退出作用域前收回任务，任何必需组件失败仍中止。
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = (executor.submit(read_states, model, image, detections)
-                   if parallel_states and len(plan) != len(items) else None)
-        return _review_plan(model, image, branch, scope, draft, detections, observation_only,
-                            detail_model, inventory_usage, plan, items, pending)
+    has_states = len(plan) != len(items)
+    with _prefetch_states(parallel_states and has_states, model, image, detections) as pending:
+        review, usage = _review_appearance(model, image, branch, scope, items, detections, observation_only)
+        timing.update(review["timingMs"])
+        if has_states:
+            # 并行时只计汇合等待与判读时间，不能与外观阶段重复计时。
+            joined = perf_counter()
+            review["checkPlan"]["items"] = plan
+            review_states(model, image, review, usage, detections, pending=pending)
+            review["parallelStates"] = pending is not None
+            timing["stateJoin"] = _elapsed_ms(joined)
+            _conclude(review, review["scopeComplete"])
+
+    for key, value in inventory_usage.items():
+        if isinstance(value, (int, float)):
+            usage[key] = usage.get(key, 0) + value
+    detail_started = perf_counter()
+    complete = not review["error"] and not review.get("followUp", {}).get("error")
+    if detail_model is not None and branch == "fire_extinguisher":
+        if PRESSURE in review["uncertain"] and complete:
+            probe_pressure(detail_model, image, review, detections, usage)
+            _conclude(review, review["scopeComplete"])
+        else:
+            _verify_dials(detail_model, image, review, detections, usage)
+    if branch == "wet_alarm_valve" and complete and not observation_only:
+        probe_alarm(model, image, review, detections, usage)
+        _conclude(review, review["scopeComplete"])
+    timing["detail"] = _elapsed_ms(detail_started)
+    if "followUp" in review:
+        follow_up = review["followUp"]
+        follow_up["resolved"] = [k for k in follow_up["resolved"] if k not in review["uncertain"]]
+        follow_up["remaining"] = [k for k in review["uncertain"]
+                                  if k in follow_up["requested"] or k in follow_up["skipped"]]
+    review["removedDraftLabels"] = [label for label in labels_from_report(draft) if label not in review["labels"]]
+    if not observation_only and not review["error"]:
+        review["suggestions"].extend(maintenance_notes(review, branch, detections.get("subjectBox")))
+    structured, public = render_evidence(review, scope, observation_only)
+    review["timingMs"] = {**timing, "total": _elapsed_ms(started)}
+    return structured, public, review, usage
 
 
-def _review_plan(model, image, branch, scope, draft, detections, observation_only,
-                 detail_model, inventory_usage, plan, items, pending):
+def _review_appearance(model, image, branch, scope, items, detections, observation_only):
+    started = perf_counter()
     allowed = [item["label"] for item in items]
     prompt = (
         f"你是独立图像证据核验员，本次主体为{scope}。只核验上传的原图；候选名称可能错。"
@@ -523,35 +599,13 @@ def _review_plan(model, image, branch, scope, draft, detections, observation_onl
     usage = dict(usage or {})
     if "supplyRegions" in detections:
         review["supplyRegions"] = detections["supplyRegions"]
-        for key, value in inventory_usage.items():
-            if isinstance(value, (int, float)):
-                usage[key] = usage.get(key, 0) + value
+    review["timingMs"] = {"appearance": _elapsed_ms(started)}
     if (review["uncertain"] or DOUBLE_CHECK.intersection(review["labels"])) and not error and isinstance(data, dict):
+        started = perf_counter()
         _resolve_gaps(model, image, branch, scope, review, detections, usage, data.get("scope_complete"))
-    if len(plan) != len(items):
-        review["checkPlan"]["items"] = plan
-        review_states(model, image, review, usage, detections, pending=pending)
-        review["parallelStates"] = pending is not None
-        _conclude(review, review["scopeComplete"])
-    if detail_model is not None and branch == "fire_extinguisher":
-        if PRESSURE in review["uncertain"] and not error and not review.get("followUp", {}).get("error"):
-            probe_pressure(detail_model, image, review, detections, usage)
-            _conclude(review, review["scopeComplete"])
-        else:
-            _verify_dials(detail_model, image, review, detections, usage)
-    if branch == "wet_alarm_valve" and not error and not observation_only and not review.get("followUp", {}).get("error"):
-        probe_alarm(model, image, review, detections, usage)
-        _conclude(review, review["scopeComplete"])
-    if "followUp" in review:
-        follow_up = review["followUp"]
-        follow_up["resolved"] = [k for k in follow_up["resolved"] if k not in review["uncertain"]]
-        follow_up["remaining"] = [k for k in review["uncertain"] if k in follow_up["requested"]]
+        review["timingMs"]["followUp"] = _elapsed_ms(started)
     review["error"] = error
     review["formatRetries"] = retry_count
     if excerpt:
         review["parseFailureExcerpt"] = excerpt
-    review["removedDraftLabels"] = [label for label in labels_from_report(draft) if label not in review["labels"]]
-    if not observation_only and not error:
-        review["suggestions"].extend(maintenance_notes(review, branch, detections.get("subjectBox")))
-    structured, public = render_evidence(review, scope, observation_only)
-    return structured, public, review, usage
+    return review, usage

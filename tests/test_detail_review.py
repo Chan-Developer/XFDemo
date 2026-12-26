@@ -83,6 +83,16 @@ def test_unresolved_pressure_requires_rotated_confirmation(second,ok):
     assert usage["calls"]==2
 
 
+def test_dial_conflict_cannot_be_overruled_by_rotation():
+    model = Mock()
+    gauge = region("灭火器/压力指示器", [.2, .2, .8, .8])
+    review = dict(checks=[dict(label=PRESSURE, state="uncertain")], captureContext="onsite",
+                  observations=[dict(text="压力表指针指向绿色区域", kind="reading", readable=True)])
+    probe_pressure(model, image(), review, {"subjectBox": [0, 0, 1, 1], "detections": [gauge]}, {})
+    assert review["checks"][0]["state"] == "uncertain" and review["dialSkipped"] == "contrary_reading"
+    model.invoke.assert_not_called()
+
+
 def test_no_blind_promotion_on_untrusted_inputs():
     model=Mock()
     gauge=region("灭火器/压力指示器",[.2,.2,.8,.8])

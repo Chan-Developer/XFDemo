@@ -104,7 +104,7 @@ def explicit_intent(value: str | None) -> IntentResult | None:
 DETAIL_IDENTITIES = {
     "fire_detector": r"进烟孔|进烟口|感烟格栅",
     "sprinkler": r"溅水盘|感温元件|玻璃球|喷头支架",
-    "emergency_lighting": r"应急双头灯|双头应急灯|出口标志|疏散指示|安全出口|应急照明标识",
+    "emergency_lighting": r"应急双头灯|双头(?:式)?(?:消防)?应急(?:照明)?灯|出口标志|疏散指示|安全出口|应急照明标识",
 }
 
 
@@ -125,6 +125,11 @@ def secondary_subject(primary, grounding, detections):
     anchor = grounding.get("evidence_bbox")
     if (not box or not anchor or same_subject(box, anchor) or same_subject(anchor, box)
             or conflicting_facility_evidence(branch, box, detections)):
+        return None
+    if branch == "emergency_lighting" and any(
+            r["confidence"] >= .65 and same_subject(r["bbox"], box)
+            and ("/洒水喷头/" in r["name"] or "/点型火灾探测器" in r["name"])
+            for r in candidate_regions(detections)):
         return None
     return {"branch": branch, "bbox": box, "confidence": confidence, "identity": evidence[:100]}
 
@@ -171,7 +176,8 @@ def build_intent_messages(query: str, image: str | None, detections: dict | None
             '"scope_hint":"internal_components|appearance|outdoor|extinguisher|facility_checks|unknown", '
             '"evidence":"一句话说明实际可见主体"}'
         )
-        if any(r["name"] == "消防供水设施/管网蝶阀" for r in candidate_regions(detections)):
+        regions = candidate_regions(detections)
+        if any(r["name"] == "消防供水设施/管网蝶阀" for r in regions):
             prompt += (
                 "特别区分供水管网与接合器：追踪管道两端。穿墙或接水箱且上下连续、"
                 "中间夹有法兰、齿盘和长柄蝶阀的直管属于water_supply。两根平行管不等于两只消防接口。"
@@ -192,6 +198,12 @@ def build_intent_messages(query: str, image: str | None, detections: dict | None
             '另给secondary对象，包含同格式的inspection_type、identity_status、confidence、'
             'distinguishing_evidence及evidence_bbox（灯具包含进线口），否则省略secondary。'
         )
+        if any("/点型火灾探测器" in r["name"] or "/洒水喷头/" in r["name"] for r in regions):
+            prompt += (
+                "先看第一张全图的顶棚和墙面交界，再核对局部：墙面带独立电源盒和两个可调灯头的"
+                "双头应急灯与顶棚点型设备分别定位。只圈各自设备，不把普通吸顶灯或整条管线圈入。"
+                "两者确实同框时将次设备写入secondary，否则secondary为null。"
+            )
     if image and detections is not None:
         return [{"role": "user", "content": image_review_content(image, prompt, detections)}]
     parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]

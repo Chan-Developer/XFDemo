@@ -116,7 +116,7 @@ def matches_claim(label, state, observation):
             return False
         if re.search(r"附近|旁边|无关|无法|仅见|疑似|看不清|不清晰", text):
             return False
-        if re.search(r"(?:没有|未见|未发现|并非|无|未|不)(?:明显|任何|导线|电线)?(?:中断|脱出|裸露|外露|露出|未穿管)", text) and positive:
+        if re.search(r"(?:没有|未见|未发现|并非|无|未|不)(?:明显|任何)?(?:导线|电线|线缆)?(?:中断|脱出|裸露|外露|露出|未穿管)", text) and positive:
             return False
         visible = re.sub(r"(?:无|未见|没有|未)(?:明显|任何)?(?:导线|电线)?(?:裸露|外露|露出)", "", text)
         if positive != bool(re.search(r"裸露|外露|露出", visible)):
@@ -205,6 +205,11 @@ def matches_claim(label, state, observation):
                 target = "水带" if label.endswith("水带") else "水枪"
                 if not re.search(target + r"(?!的?(?:支架|固定架|挂架|接头|卡扣|存放|安装位|托架|架|接口|收纳))", text):
                     return False
+                # 兼容“有…水枪”“盘卷的…水带”的前置描述，不能把支架或接头当本体。
+                if (observation["kind"] == "visual" and not re.search(r"仅有|并非|不是|不含|无(?:完整|实际)|字样|图示|图案|尚未|不再|未装", text)
+                        and re.search(rf"(?:有|装有|盘卷|悬挂|折叠|挂放|盘绕)(?:的)?(?:[灰白黑银浅深米]+色)?(?:织物)?"
+                                      rf"(?:消防)?{target}(?:本体)?(?:[，,。；;]|$)", text)):
+                    return True
                 if re.search(target + r"(?:为[^，。；]{1,12}，)?(?:呈)?(?:折叠|盘卷|盘绕|成卷|悬挂|垂挂|竖放|挂放|固定于|固定在|位于箱)", text):
                     return True
             if label == "室内消火栓箱门缺失" and re.search(r"(?:箱门|门体|门板)(?:已经|已|呈|处于|部分)?(?:打开|开启|敞开|关闭|闭合)", text):

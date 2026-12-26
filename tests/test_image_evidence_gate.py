@@ -239,6 +239,8 @@ def test_second_subject_requires_a_separate_and_specific_identity():
     lamp = dict(inspection_type="emergency_lighting", identity_status="confirmed", confidence=.94,
                 evidence_bbox=[600, 20, 980, 500], distinguishing_evidence="安全出口标志灯")
     assert secondary_subject("fire_detector", {**primary, "secondary": lamp}, {})["bbox"][0] == .6
+    conflict = dict(className="火灾自动报警系统/点型火灾探测器", confidence=.9, bboxNorm=[.7, .1, .8, .2])
+    assert not secondary_subject("fire_detector", {**primary, "secondary": lamp}, {"detections": [conflict]})
     for invalid in (dict(confidence=.3), dict(confidence=True), dict(identity_status="uncertain"),
                     dict(evidence_bbox=[100, 100, 300, 300]), dict(distinguishing_evidence="普通吸顶灯"),
                     dict(distinguishing_evidence="未见安全出口标志"), dict(inspection_type=["sprinkler"])):
@@ -535,7 +537,7 @@ def test_original_sprinkler_pixels_and_scoped_follow_up(width, expected):
     model.invoke.side_effect = [_reply(review([], [], capture_context="onsite")),
                                 _reply([_focus_row(label, "喷头感温元件裸露，无包裹", bbox=[252, 465, 312, 539])])]
     _, report, result, _ = review_image_evidence(model, "image", "sprinkler", "洒水喷头", "", detections)
-    assert model.invoke.call_count == 2
+    assert model.invoke.call_count == (1 if width == 600 else 2)
     for call in model.invoke.call_args_list:
         prompt = call.args[0][0]["content"][1]["text"]
         assert label in prompt and "溅水盘" in prompt and name in prompt
@@ -544,6 +546,17 @@ def test_original_sprinkler_pixels_and_scoped_follow_up(width, expected):
     assert "待核" not in report and "未验证设备运行功能" not in report and label not in report
     if width == 600:
         assert result["detailLimit"]["width"] == 24 and result["followUp"]["remaining"] == [label]
+        assert result["followUp"]["requested"] == []
+        assert result["followUp"]["skipped"] == {label: "insufficient_original_detail_pixels"}
         assert "感温元件细节不清" in report
     else:
         assert result["followUp"]["resolved"] == [label] and "请近拍" not in report
+
+
+def test_product_photo_does_not_recheck_installation_or_pass():
+    model = Mock()
+    model.invoke.return_value = _reply(review([], [], capture_context="product"))
+    _, _, result, _ = review_image_evidence(model, "image", "water_pump_connector", "水泵接合器", "", {})
+    assert set(result["followUp"]["skipped"]) == set(EXTENDED_LABELS["water_pump_connector"])
+    assert result["verdict"] == "无法判断" and not result["labels"]
+    model.invoke.assert_called_once()

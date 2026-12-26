@@ -149,6 +149,7 @@ def test_closed_valve_without_plate_does_not_invent_conflict():
 
 @pytest.mark.parametrize("position,expected", [
     ([.12, .12, .18, .17], "supported"),
+    ([.1, .1, .2, .2], "uncertain"),
     ([.7, .7, .8, .75], "uncertain"),
     (None, "uncertain"),
 ])
@@ -194,6 +195,23 @@ def test_state_read_and_appearance_overlap_without_double_count(monkeypatch):
         model, "image", "water_supply", "消防供水设施", "", {}, parallel_states=True)
     assert audit["parallelStates"] and VALVE in audit["labels"]
     assert usage == {"total_tokens": 17} and model.invoke.call_count == 2
+    assert {"appearance", "inventory", "followUp", "stateJoin", "total"} <= audit["timingMs"].keys()
+
+
+def test_prefetch_is_bounded_and_releases_slot_on_failure(monkeypatch):
+    from backend.modules.inspection import evidence_gate as gate
+    from backend.modules.inspection.availability import ComponentUnavailable
+
+    reader = Mock(side_effect=[ComponentUnavailable("模型 3"), "next"])
+    monkeypatch.setattr(gate, "read_states", reader)
+    with pytest.raises(ComponentUnavailable):
+        with gate._prefetch_states(True, None, "", {}) as pending:
+            with gate._prefetch_states(True, None, "", {}) as busy:
+                assert busy is None
+            pending.result()
+    with gate._prefetch_states(True, None, "", {}) as fresh:
+        assert fresh.result() == "next"
+    assert reader.call_count == 2
 
 
 @pytest.mark.parametrize("fields,expected", [

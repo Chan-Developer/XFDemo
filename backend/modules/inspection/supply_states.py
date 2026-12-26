@@ -46,7 +46,12 @@ clear：能辨清阀型、长把手与管道方向且无透视歧义才为true�
 
 class Reading(NamedTuple):
     state: str
-    text: str
+    pose: str
+    plate: str = ""
+
+    @property
+    def text(self):
+        return f"{self.pose}，挂牌为{self.plate}" if self.plate else self.pose
 
 
 def valve_reading(row):
@@ -85,7 +90,7 @@ def valve_reading(row):
     if plate in ("normally_closed", "normally_open"):
         expected = "closed" if plate == "normally_closed" else "open"
         tag = "常闭" if expected == "closed" else "常开"
-        return Reading("supported" if pose != expected else "refuted", f"{basis}{status}，挂牌为{tag}")
+        return Reading("supported" if pose != expected else "refuted", basis + status, tag)
     if plate not in (None, "", "unknown"):
         return None
     # 无挂牌时只提示核对干管关闭风险，不能声称与设计状态不符。
@@ -333,7 +338,10 @@ def _confirmed_plate(review, targets, key, text):
             continue
         owners = [k for k, t in targets.items() if t["part"] == "控制阀"
                   and contains_detail(fact["bbox"], _expand(t["bbox"]))]
-        if owners == [key] and re.search("牌|标识", fact["text"]) and not re.search("模糊|不清|无法|并非", fact["text"]):
+        # 整阀框不能重复作为牌面特写。须能独立定位文字且只对应这一只阀。
+        if owners != [key] or contains_detail(targets[key]["bbox"], fact["bbox"]):
+            continue
+        if re.search("牌|标识", fact["text"]) and not re.search("模糊|不清|无法|并非|未见|相邻|别处", fact["text"]):
             signs.update(re.findall("常[开闭]", fact["text"]))
     return signs == {text}
 
@@ -362,12 +370,11 @@ def record_state_readings(review, targets, items, strips):
                         local_pose, reading = reading.text, None
                 else:
                     reading = valve_reading(row) if label == VALVE else mode_reading(row, strips.get(key))
-            if reading and reading.state == "supported" and _small_valve(target) and "，挂牌为" in reading.text:
-                pose, sign = reading.text.split("，挂牌为", 1)
-                if not _confirmed_plate(review, targets, key, sign):
-                    # 保留读到的姿态，不能将未证实的冲突反过来当作正常。
-                    reading = Reading("uncertain", pose)
-                    review.setdefault("unverifiedPlates", []).append(key)
+            if (reading and reading.state == "supported" and _small_valve(target) and reading.plate
+                    and not _confirmed_plate(review, targets, key, reading.plate)):
+                # 保留读到的姿态，不能将未证实的冲突反过来当作正常。
+                reading = Reading("uncertain", reading.pose)
+                review.setdefault("unverifiedPlates", []).append(key)
             readings[key] = reading
             review["stateReadings"].append({"id":key, **target, "raw":row,
                                             "localPose": local_pose,

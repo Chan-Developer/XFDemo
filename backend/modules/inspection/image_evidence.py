@@ -176,7 +176,6 @@ def image_review_content(image: str, prompt: str, result: dict | None = None, *,
     regions = candidate_regions(result, include_review)
     if checks is not None:
         # 只把该主体、该检查项的候选作为局部提示；原始全图始终保留。
-        names = {name for item in checks for name in item["components"]}
         source = result or {}
         anchor = normalized_box(source.get("focusBox") or source.get("subjectBox"))
         owners = {name: item.get("subjectBox", anchor) for item in checks for name in item["components"]}
@@ -189,7 +188,7 @@ def image_review_content(image: str, prompt: str, result: dict | None = None, *,
         if "supplyRegions" in (result or {}):
             # 原图定位是核验线索，不伪造 YOLO 置信度或修改前端检测框数量。
             regions = [{"name": r["part"], "bbox": r["bbox"]} for r in result["supplyRegions"]
-                       if r["part"] in names]
+                       if r["part"] in owners]
             regions.sort(key=lambda r: r["name"] not in ("控制阀", "压力表", "控制柜"))
     text = prompt + "\n候选区域（可能误检；不可直接当作事实）：" + json.dumps(regions, ensure_ascii=False)
     if any(item.get("reviewOnly") for item in regions):

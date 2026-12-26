@@ -169,6 +169,18 @@ def test_denying_clutter_does_not_contradict_presence_or_create_a_defect():
     assert not validate_evidence(review((GUN, "supported", note["text"])), [GUN], {})["labels"]
 
 
+@pytest.mark.parametrize("label,text,expected", [
+    (GUN, "左侧有灰色消防水枪，带喷嘴和支架", True),
+    ("室内消火栓无消防水带", "箱内有折叠盘卷的浅色织物消防水带，覆盖栓体后方区域", True),
+    (GUN, "左侧有灰色消防水枪支架", False),
+    (GUN, "左侧有消防水枪，实际是图案", False),
+    ("室内消火栓无消防水带", "箱内有织物消防水带接头", False),
+])
+def test_presence_with_preceding_attribute(label, text, expected):
+    result = validate_evidence(review((label, "refuted", text)), [label], {})
+    assert (result["verdict"] == "合规") == expected
+
+
 def test_not_missing_is_not_missing_evidence():
     label = "室内消火栓消防接口缺失"
     data = review((label, "refuted", "栓体前端消防接口未缺失"))

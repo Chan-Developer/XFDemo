@@ -46,6 +46,8 @@ def _missing_detail(review, scope):
             other = "其余泵柜" if MODE in review.get("partialStateIds", {}) else ""
             return f"{other}无法看清手动或自动挡位。", "请近拍选择开关及其刻度，或拍清手动、自动指示灯及文字。"
         if VALVE in missing or SEAL in missing:
+            if VALVE in missing and review.get("unverifiedPlates"):
+                return "无法确认挂牌要求与阀位是否一致。", "请同框拍清阀门、手柄和对应挂牌。"
             gaps = [key for label, key in [(VALVE, "实际阀位"), (SEAL, "固定措施")] if label in missing]
             shot = "拍清阀门固定处的铅封或锁链" if VALVE not in missing else SUPPLY_RULES[VALVE].capture
             if VALVE in review.get("partialStateIds", {}):

@@ -145,6 +145,10 @@ def probe_pressure(model, image, review, detections, usage):
     anchor = normalized_box(detections.get("subjectBox"))
     if not check or not anchor:
         return
+    # 已有反向读数时，原规则不允许靠旋转图单独翻案。提前返回，保留冲突供人工核查。
+    if any(matches_claim(PRESSURE, "refuted", o) for o in review["observations"]):
+        review["dialSkipped"] = "contrary_reading"
+        return
     regions = [r for r in candidate_regions(detections) if r["name"] == "灭火器/压力指示器"
                and contains_detail(r["bbox"], anchor)]
     if len(regions) != 1 or regions[0]["confidence"] < .65:
@@ -181,8 +185,6 @@ def probe_pressure(model, image, review, detections, usage):
         return
     first, second = readings
     if first["zone"] != second["zone"] or (second["clock"]-first["clock"]) % 12 != 3:
-        return
-    if any(matches_claim(PRESSURE, "refuted", o) for o in review["observations"]):
         return
     if band_matches(image, box, first["clock"], first["zone"]):
         record(review, check, box, f"压力表指针指向{color}色区，约{first['clock']}点钟方向")
