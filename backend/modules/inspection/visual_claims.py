@@ -1,7 +1,7 @@
 """识别复核证据的语义方向。只验证模型引用的事实，不从关键词自行生成结论。"""
 import re
 
-from backend.modules.inspection.facility_checks import STATE_CUES
+from backend.modules.inspection.facility_checks import PIN, STATE_CUES, WIRING
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, matches_supply
 
 INSTRUCTION = "室内消火栓箱操作说明缺失或不清晰"
@@ -101,6 +101,35 @@ def matches_claim(label, state, observation):
         return False
     if label in SUPPLY_RULES:
         return matches_supply(label, positive, observation)
+    if label == PIN:
+        if re.search(r"遮挡|模糊|看不清|未拍|不可见|无法辨|未见缺失|无缺失", text.replace("无遮挡", "")):
+            return False
+        if positive:
+            return bool(observation["kind"] == "absence" and observation["coverage_complete"]
+                        and re.search(r"(?:销孔|插孔|销位).{0,6}(?:为空|空置|空孔|未插销)", text)
+                        and not re.search(r"非空|并非|不是|在位|已插|插有", text))
+        return bool(observation["kind"] == "visual"
+                    and re.search(r"保险(?:销|栓)(?:清晰|完整|已)?(?:在位|穿过|插入|插在|可见)", text)
+                    and not re.search(r"缺失|未插|未见|未装|并非|没有|未穿", text))
+    if label == WIRING:
+        if observation["kind"] != "visual" or not re.search(r"进线口|出线口|接线处|接线端|连接处", text):
+            return False
+        if re.search(r"附近|旁边|无关|无法|仅见|疑似|看不清|不清晰", text):
+            return False
+        if re.search(r"(?:没有|未见|未发现|并非|无|未|不)(?:明显|任何|导线|电线)?(?:中断|脱出|裸露|外露|露出|未穿管)", text) and positive:
+            return False
+        visible = re.sub(r"(?:无|未见|没有|未)(?:明显|任何)?(?:导线|电线)?(?:裸露|外露|露出)", "", text)
+        if positive != bool(re.search(r"裸露|外露|露出", visible)):
+            return False
+    if positive and label == "水泵接合器操作区域被遮挡":
+        # 判断物体是否挡住操作面，而非照片中是否同时出现绿植和设备。
+        if not re.search(r"(?:手轮|接口|操作面|操作区域|操作区|操作空间|取用路径)[^，。；]{0,12}(?:被.{0,6}挡|受阻|堵塞|无法)"
+                         r"|(?:阻挡|挡住|遮挡|堵塞|占用)(?:了|住)?(?:接合器)?(?:操作|接口|手轮|取用)"
+                         r"|无法(?:接近|连接|转动|操作)", text):
+            return False
+    if positive and label == "室外消火栓明显破损或锈蚀" and re.search("锈|腐蚀", text):
+        if not re.search("锈蚀穿孔|成片|大面积|深度腐蚀|起层|起皮脱落|明显凹坑|断裂|破洞|裂口", text):
+            return False
     if label == "疏散通道被占用堵塞" and not positive:
         if re.search(r"闭合|关着|关闭", text) and re.search(r"门后|门前后|门内外|两侧均", text):
             return False

@@ -1,9 +1,15 @@
 """Candidate visual checks; not a substitute for an on-site functional inspection."""
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES
 
+WIRING = "应急照明和疏散指示标志系统线路未穿管保护或未保护到位"
+PIN = "灭火器保险装置缺失"
+
 # Keys follow the dataset topology. Terms bind cited observations to both the
 # component and its condition; detector confidence alone is not a verdict.
 FACILITY_CHECKS = {
+    "emergency_lighting": ("应急照明与疏散指示灯具", {
+        WIRING: (("应急灯", "应急照明", "标志灯", "疏散指示灯", "出口灯"), ("线路", "电线", "导线", "线缆", "进线")),
+    }),
     "water_pump_connector": ("水泵接合器", {
         "水泵接合器操作区域被遮挡": (("操作区域", "操作空间", "操作面", "操作区", "手轮", "接口", "取用路径"),),
         "水泵接合器现场标志缺失": (("标志", "标识牌", "标牌", "指示牌"),),
@@ -40,6 +46,7 @@ EXTENDED_TERMS = {label: terms for _, checks in FACILITY_CHECKS.values() for lab
 
 # 每次只给当前设施的观察要点，不带入其他设施的判定条件。
 REVIEW_FOCUS = {
+    "emergency_lighting": "只看能连续追踪到这盏灯的接线，说明连接位置、保护管或线槽的终点及外露段。不能从拍摄角度推断暗敷部分。",
     "indoor_hydrant": "关门只看外观，操作说明仅供建议。开门核对水带和水枪各自存放位置，未连接不等于缺失；"
                       "软管弧度不是折痕，区分朝墙外与左右侧向的栓口。另记录明确堆放在箱内的杂物及其位置。",
     "outdoor_hydrant": "分别核对栓体、出水口与接近路径。仅底部绿植不等于阻挡取用。",
@@ -66,6 +73,7 @@ REVIEW_FOCUS = {
 # Require a directional observation as well as a component name. Mixed or
 # ambiguous descriptions can be reviewed by a person; do not guess polarity.
 STATE_CUES = {
+    WIRING: ("未穿管|保护管中断|未入管|无保护管|脱出线槽", "全段穿管|全程穿管|线槽连续|保护管连续"),
     "水泵接合器操作区域被遮挡": ("堆放|遮挡|阻挡|遮蔽|堵塞", "畅通|无遮挡|未被遮挡|无阻挡|无障碍|完全暴露"),
     "水泵接合器现场标志缺失": ("为空|未设|缺失|未见", "可见|清晰标明|设有|立有|悬挂|标有"),
     "报警管路阀门关闭": ("关闭|关位", "全开|开位|开启"),

@@ -58,7 +58,7 @@ UNKNOWN_REPORT = """一、检测结论：无法判断
 请重新拍摄消防设施主体及其关键部位，确保设备轮廓、标识和组件清晰可见。"""
 
 
-TRACE_VERSION = "image-evidence-v10-m3"
+TRACE_VERSION = "image-evidence-v11"
 
 
 def expected_scope_for_branch(branch_key: str, task: str) -> str:
@@ -118,8 +118,11 @@ def _probe_for_intent(
 
 
 class InspectionAgent:
+    local_review = False
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.local_review = settings.local_review
         self.model = create_model_client(settings, provider=settings.first_provider)
         self.judge_model = create_model_client(
             settings,
@@ -217,6 +220,8 @@ class InspectionAgent:
                     structured, report, evidence_review, description_usage = review_image_evidence(
                         self.evidence_model, image, intent.inspection_type, intent.display_name,
                         "", {**raw, "subjectBox": route_meta.get("subjectBox")},
+                        secondary=review_meta.get("secondary"),
+                        parallel_states=self.local_review,
                     )
                     usage = {key: route_review_usage.get(key, 0) + description_usage.get(key, 0)
                              for key in set(route_review_usage) | set(description_usage)}
@@ -231,7 +236,8 @@ class InspectionAgent:
                             "usage": usage, "yolo": raw,
                             "trace": {"version": TRACE_VERSION, "inspectionType": intent.inspection_type,
                                       "inspectionName": intent.display_name, "stages": stages,
-                                      "summary": {"final": {"scope": intent.display_name, "verdict": evidence_review["verdict"],
+                                      "summary": {"final": {"scope": evidence_review.get("checkPlan", {}).get("scope", intent.display_name),
+                                                            "verdict": evidence_review["verdict"],
                                                             "labels": evidence_review["labels"]}},
                                       "weights": raw.get("weights")}}
                 yolo_result, reviewed_task = _probe_for_intent(
@@ -295,15 +301,10 @@ class InspectionAgent:
         judge_task = route_task
         expected_scope = expected_scope_for_branch(branch.key, route_task)
         prepared["task"] = requested_task if branch.key == "indoor_hydrant" else route_task
-        prepared["messages"] = build_messages(
-            query=prepared["query"],
-            image=image,
-            task=route_task,
-            branch_key=branch.key,
-            yolo_result=yolo_result,
-        )
+        skip_draft = self.local_review and "unifiedResult" in route_meta
         stages.append({
             "id": "intent_router",
+            "draftSkipped": skip_draft,
             "name": "yolo_router",
             "title": "目标识别与任务分流",
             "status": "ok" if route_meta.get("source") != "rule_fallback" else "warn",
@@ -362,6 +363,19 @@ class InspectionAgent:
             inspectionType=branch.key,
         )
         stage_started = time.perf_counter()
+        # 本地同一服务已做原图分类。独立核验从不读取草稿，只在审计时比较旧标签。
+        if skip_draft:
+            prepared["task"] = route_task
+            emit_progress(progress_callback, stage="analysis", status="complete", label="已确认核验范围")
+            emit_progress(progress_callback, stage="review", status="running", label="正在核验原图证据")
+            return self._finish_grounded_report(
+                prepared, branch, route_meta, yolo_result, "", "",
+                expected_scope, stages, route_review_usage, pipeline_started, progress_callback,
+            )
+        prepared["messages"] = build_messages(
+            query=prepared["query"], image=image, task=route_task,
+            branch_key=branch.key, yolo_result=yolo_result,
+        )
         first = invoke_required(self.model, prepared["messages"], LOCAL)
         raw_report = trim_output(strip_reasoning(first.content), self.settings.max_output_chars)
         # 多段报告中取主要报告

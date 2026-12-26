@@ -1,5 +1,6 @@
 """将已通过核验的隐患和保养建议分开。建议不改变判定，不凭设施名生成法规。"""
 import re
+from backend.modules.inspection.facility_checks import PIN, WIRING
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE, MODE
 
 from backend.modules.inspection.image_evidence import normalized_box, same_subject
@@ -16,6 +17,8 @@ STATE = "设备可见状态异常"
 
 # 标签供检索和统计使用；报告只描述本项，避免将同类其他配件一并判为缺失。
 DESCRIPTIONS = {
+    PIN: "灭火器压把处疑似缺少保险销。",
+    WIRING: "应急灯具接线处疑似存在未受保护的线路。",
     VALVE: "供水控制阀疑似关闭或与挂牌要求不符。",
     MODE: "泵柜显示手动模式，需核实是否为检修或试验工况。",
     "室内消火栓无消防水枪": "消火栓箱内疑似缺少消防水枪。",
@@ -32,6 +35,8 @@ DESCRIPTIONS = {
 
 # 一项核实的问题对应一条建议，不将同一大类的其他缺陷拼入报告。
 GUIDANCE = {
+    PIN: (CONFIG, "请维保人员核对该灭火器的保险装置。"),
+    WIRING: ("线路保护异常", "请维保人员核实接线处和保护管槽的连续性。"),
     "室内消火栓无消防水枪": (CONFIG, "补齐消防水枪，核对存放位置。"),
     "室内消火栓无消防水带": (CONFIG, "补齐消防水带，核对配套接口。"),
     "室内消火栓手轮缺失": (CONFIG, "补齐手轮并由维保人员核实阀门状态。"),

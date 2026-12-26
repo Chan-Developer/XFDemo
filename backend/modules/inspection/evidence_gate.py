@@ -6,13 +6,14 @@ Malformed/incomplete reviews cannot silently restore the draft's verdict.
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from backend.modules.inspection.availability import LOCAL, ComponentError, invoke_required
 from backend.modules.inspection.check_plan import build_check_plan, check_questions, inapplicable_fact
 from backend.modules.inspection.detail_reads import probe_alarm, probe_pressure
 from backend.modules.inspection.evidence_summary import render_evidence
-from backend.modules.inspection.facility_checks import EXTENDED_TERMS, EXTENDED_TYPES, REVIEW_FOCUS
+from backend.modules.inspection.facility_checks import EXTENDED_TERMS, EXTENDED_TYPES, PIN, REVIEW_FOCUS, WIRING
 from backend.modules.inspection.focused_review import review_gaps
 from backend.modules.inspection.visual_claims import (
     COVER, CYLINDER, DETAIL_SCOPES, DIAL_PROMPT, INSTRUCTION, MOUNT, PANEL, PRESSURE, SPRINKLER,
@@ -24,15 +25,16 @@ from backend.modules.inspection.image_evidence import (
 )
 from backend.modules.inspection.parser import extract_json_object, labels_from_report
 from backend.modules.inspection.screening import maintenance_notes
-from backend.modules.inspection.supply_states import STATE_PARTS, review_states
+from backend.modules.inspection.supply_states import STATE_PARTS, read_states, review_states
 from backend.modules.inspection.water_supply import (
-    INVENTORY, RULES as SUPPLY_RULES, grounded_supply, supply_regions,
+    INVENTORY, RULES as SUPPLY_RULES, RUST, grounded_supply, supply_regions,
 )
 
 
 # Require the cited observation to actually concern the checked component.
 # In particular, a hose reel's soft tube is not evidence of a fire hose.
 TARGET_TERMS = {
+    PIN: (("保险销", "保险栓", "销孔", "保险装置"),),
     **EXTENDED_TERMS,
     "室内消火栓手轮缺失": (("手轮",),),
     "室内消火栓栓口方向错误": (("栓口", "接口", "出水口"),),
@@ -54,7 +56,7 @@ TARGET_TERMS = {
     "灭火器缺失或数量不足": (("灭火器",),),
     "灭火器压力指示异常": (("表盘", "指针", "压力"),),
     "灭火器压力指示器不可辨": (("表盘", "指针", "压力"),),
-    "灭火器喷管或压把缺失损坏": (("喷管", "压把", "保险"),),
+    "灭火器喷管或压把缺失损坏": (("喷管", "压把"),),
     "灭火器瓶体明显破损或锈蚀": (("瓶体", "筒体"),),
     "灭火器被遮挡或取用受限": (("灭火器",), ("遮挡", "取用", "通道", "阻挡")),
 }
@@ -81,6 +83,7 @@ def _text(value: Any) -> str:
 
 
 PRESENCE_TARGETS = {
+    PIN: "灭火器/保险装置",
     "室内消火栓无消防水带": "室内消火栓/消防水带",
     "室内消火栓无消防水枪": "室内消火栓/消防水枪",
     "室内消火栓手轮缺失": "室内消火栓/消火栓手轮",
@@ -152,10 +155,11 @@ def _presence_reference(label, observations, regions):
 
 def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=()) -> dict:
     data = data if isinstance(data, dict) else {}
-    anchor = normalized_box(detections.get("subjectBox"))
-    regions = [r for r in candidate_regions(detections) if r["confidence"] >= 0.65
-               and (not anchor or same_subject(r["bbox"], anchor))]
-    limit = _small_detail_limit(allowed, detections, anchor)
+    primary = normalized_box(detections.get("subjectBox"))
+    anchors = detections.get("checkAnchors", {})
+    candidates = [r for r in candidate_regions(detections) if r["confidence"] >= 0.65]
+    limits = {label: limit for label in allowed if
+              (limit := _small_detail_limit([label], detections, anchors.get(label, primary)))}
     observations, rejected, seen = {}, [], set()
     rows = data.get("observations")
     for row in (rows if isinstance(rows, list) else [])[:16]:
@@ -208,6 +212,9 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
         if not isinstance(row, dict) or not isinstance(row.get("label"), str) or row["label"] not in allowed:
             continue
         label = row["label"]
+        # 共享一次推理，但主、次设备的定位、像素门槛和证据不能互用。
+        anchor = anchors.get(label, primary)
+        regions = [r for r in candidates if not anchor or same_subject(r["bbox"], anchor)]
         if label in checks:
             duplicate_checks.add(label)
         refs = row.get("evidence_ids")
@@ -232,8 +239,15 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
             if fact:
                 relevant, valid = [fact], True
                 relinked.append(label)
-        if anchor and label in {COVER, MOUNT, SPRINKLER, PRESSURE, PANEL}:
+        if anchor and label in {COVER, MOUNT, SPRINKLER, PRESSURE, PANEL, PIN, WIRING}:
             relevant = [o for o in relevant if same_subject(o["bbox"], anchor)]
+        if label == WIRING:
+            valid = valid and data.get("capture_context") == "onsite" and bool(anchor)
+        if label == PIN and state == "supported":
+            valid = valid and bool(anchor) and any(
+                min((o["bbox"][2]-o["bbox"][0]) * detections.get("imageWidth", 0),
+                    (o["bbox"][3]-o["bbox"][1]) * detections.get("imageHeight", 0)) >= 32
+                for o in relevant if o["kind"] == "absence")
         if label in {COVER, MOUNT, SPRINKLER}:
             target = "sprinkler" if label == SPRINKLER else "fire_detector"
             relevant = [o for o in relevant if not conflicting_facility_evidence(target, o["bbox"], detections)]
@@ -246,7 +260,7 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
             relevant = [o for o in relevant
                         if (o["bbox"][2] - o["bbox"][0]) * detections["imageWidth"] >= 32
                         and (o["bbox"][3] - o["bbox"][1]) * detections["imageHeight"] >= 32]
-        if limit and label in {SPRINKLER, COVER, MOUNT}:
+        if label in limits:
             relevant = []
         valid = valid and bool(relevant)
         if state == "supported" and ("缺失" in label or "无消防" in label or "无箱体" in label or "数量不足" in label) and not (
@@ -286,8 +300,9 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
               "relinked": relinked,
               "scopeComplete": data.get("scope_complete") is True,
               "captureContext": data.get("capture_context") if data.get("capture_context") in ("onsite", "product", "unknown") else "unknown"}
-    if limit:
-        review["detailLimit"] = limit
+    if limits:
+        review["detailLimit"] = next(iter(limits.values()))
+        review["detailLimits"] = limits
     _conclude(review, data.get("scope_complete"))
     return review
 
@@ -307,13 +322,17 @@ def _conclude(review, coverage):
     review["detailOnly"] = local and review["verdict"] == "合规"
 
 
+DOUBLE_CHECK = {CYLINDER, RUST, "室外消火栓明显破损或锈蚀"}
+
+
 def _resolve_gaps(model, image, branch, scope, review, detections, usage, coverage):
-    # 瓶体污渍与损伤易混。暂存首轮损伤证据，复用同一次补核，不给第二轮看首轮结论。
-    cylinder = next((c for c in review["checks"] if c["label"] == CYLINDER), None)
-    first_damage = []
-    if cylinder and cylinder["state"] == "supported":
-        first_damage = [o for o in review["observations"] if o["id"] in cylinder["evidence_ids"]]
-        cylinder.update(state="uncertain", evidence_ids=[])
+    # 易混淆的污渍、掉漆与锈蚀在同一轮补核中反查，不向复核者展示首轮结论。
+    first_damage = {}
+    for check in review["checks"]:
+        if check["label"] in DOUBLE_CHECK and check["state"] == "supported":
+            first_damage[check["label"]] = [o for o in review["observations"] if o["id"] in check["evidence_ids"]]
+            check.update(state="uncertain", evidence_ids=[])
+    if first_damage:
         _conclude(review, coverage)
     pending = review["uncertain"]
     items = [item for item in review["checkPlan"]["items"] if item["label"] in pending]
@@ -323,7 +342,7 @@ def _resolve_gaps(model, image, branch, scope, review, detections, usage, covera
             usage[key] = usage.get(key, 0) + value
     trace = review["followUp"] = {"requested": pending, "resolved": [], "conflicts": []}
     if first_damage:
-        trace["initialDamageIds"] = [o["id"] for o in first_damage]
+        trace["initialDamageIds"] = [o["id"] for group in first_damage.values() for o in group]
     if data is None:
         trace["error"] = "invalid_follow_up_json"
         return
@@ -348,12 +367,12 @@ def _resolve_gaps(model, image, branch, scope, review, detections, usage, covera
             trace["conflicts"].append(label)
             trace.setdefault("disputed", []).append({"label": label, "observation": fact})
             continue
-        if label == CYLINDER and updated["state"] == "supported":
+        if label in DOUBLE_CHECK and updated["state"] == "supported":
             defects = cylinder_defects(fact["text"])
             # 仅复核新增的锈蚀或凹陷不能单独进入结果；同一位置、同一损伤类型才可采纳。
             if not any(defects and defects == cylinder_defects(o["text"])
                        and (same_subject(o["bbox"], fact["bbox"]) or same_subject(fact["bbox"], o["bbox"]))
-                       for o in first_damage):
+                       for o in first_damage.get(label, [])):
                 trace["conflicts"].append(label)
                 trace.setdefault("disputed", []).append({"label": label, "observation": fact})
                 continue
@@ -402,7 +421,7 @@ def _verify_dials(model, image, review, detections, usage):
 
 def review_image_evidence(model: Any, image: str, branch: str, scope: str,
                           draft: str, detections: dict, observation_only: bool = False,
-                          *, detail_model: Any = None) -> tuple[str, str, dict, dict]:
+                          *, detail_model: Any = None, parallel_states=False, secondary=None) -> tuple[str, str, dict, dict]:
     inventory_usage = {}
     if branch == "water_supply" and not observation_only:
         # 泵房与泵柜共用一个大类。先在原图确认可见部位，不能直接下发整类问题。
@@ -417,8 +436,26 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
             return structured, public, review, inventory_usage
     detections = inspection_focus(detections, branch)
     plan = [] if observation_only else build_check_plan(branch, scope, detections)
+    if secondary and not observation_only:
+        other = secondary["branch"]
+        box = secondary["bbox"]
+        extra = build_check_plan(other, EXTENDED_TYPES[other], {**detections, "subjectBox": box})
+        detections = {**detections, "secondary": secondary,
+                      "checkAnchors": {item["label"]: box for item in extra}}
+        scope += "、" + EXTENDED_TYPES[other]
+        plan.extend({**item, "subjectBox": box} for item in extra)
     # 状态由独立读数判定，不允许通用外观检查借用挂牌或按钮文字。
     items = [item for item in plan if item["label"] not in STATE_PARTS]
+    # 每次最多额外一条请求；退出作用域前收回任务，任何必需组件失败仍中止。
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = (executor.submit(read_states, model, image, detections)
+                   if parallel_states and len(plan) != len(items) else None)
+        return _review_plan(model, image, branch, scope, draft, detections, observation_only,
+                            detail_model, inventory_usage, plan, items, pending)
+
+
+def _review_plan(model, image, branch, scope, draft, detections, observation_only,
+                 detail_model, inventory_usage, plan, items, pending):
     allowed = [item["label"] for item in items]
     prompt = (
         f"你是独立图像证据核验员，本次主体为{scope}。只核验上传的原图；候选名称可能错。"
@@ -481,17 +518,20 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
         data, error = None, "evidence_review_unavailable"
     review = validate_evidence(data, allowed, detections)
     review["checkPlan"] = {"branch": branch, "scope": scope, "items": items}
+    if "secondary" in detections:
+        review["checkPlan"]["secondary"] = detections["secondary"]
     usage = dict(usage or {})
     if "supplyRegions" in detections:
         review["supplyRegions"] = detections["supplyRegions"]
         for key, value in inventory_usage.items():
             if isinstance(value, (int, float)):
                 usage[key] = usage.get(key, 0) + value
-    if (review["uncertain"] or CYLINDER in review["labels"]) and not error and isinstance(data, dict):
+    if (review["uncertain"] or DOUBLE_CHECK.intersection(review["labels"])) and not error and isinstance(data, dict):
         _resolve_gaps(model, image, branch, scope, review, detections, usage, data.get("scope_complete"))
     if len(plan) != len(items):
         review["checkPlan"]["items"] = plan
-        review_states(model, image, review, usage, detections)
+        review_states(model, image, review, usage, detections, pending=pending)
+        review["parallelStates"] = pending is not None
         _conclude(review, review["scopeComplete"])
     if detail_model is not None and branch == "fire_extinguisher":
         if PRESSURE in review["uncertain"] and not error and not review.get("followUp", {}).get("error"):

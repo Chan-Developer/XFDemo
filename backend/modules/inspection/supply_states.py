@@ -1,4 +1,5 @@
 """供水设备的状态读数。模型只定位和读图，按同一实例的证据决定能否提示异常。"""
+import re
 from collections import Counter
 from typing import NamedTuple
 
@@ -256,9 +257,9 @@ def _retry_selector(model, image, review, items, strips, extra, usage):
         row.update(clear=True, pointer="manual" if label=="手动" else "auto", pointer_text=label)
 
 
-def review_states(model, image, review, usage, detections):
-    """在同一次请求中比较原图与编号局部。坐标沿用定位结果，禁止跨实例拼接。"""
-    targets = {f"T{i}": r for i, r in enumerate(review["supplyRegions"], 1)
+def read_states(model, image, detections):
+    """只读取已定位部位。此阶段不读写主报告，可与外观核验同时执行。"""
+    targets = {f"T{i}": r for i, r in enumerate(detections["supplyRegions"], 1)
                if r["part"] in STATE_PARTS.values()}
     if not targets:
         return
@@ -305,6 +306,16 @@ def review_states(model, image, review, usage, detections):
     if small:
         content.append({"type":"text", "text":f"仅远景阀 {ids} 要输出tip，其他编号按各自字段。只返回items的JSON。"})
     answer = invoke_required(model, [{"role":"user", "content":content}])
+    return targets, strips, extra, answer
+
+
+def review_states(model, image, review, usage, detections, *, pending=None):
+    """汇合后才校验读数，避免后台任务修改同一份证据或重复计算 token。"""
+    batch = pending.result() if pending is not None else read_states(
+        model, image, {**detections, "supplyRegions": review["supplyRegions"]})
+    if batch is None:
+        return
+    targets, strips, extra, answer = batch
     for k, v in (answer.usage or {}).items():
         if isinstance(v, (float, int)):
             usage[k] = usage.get(k, 0) + v
@@ -312,6 +323,19 @@ def review_states(model, image, review, usage, detections):
     items = data.get("items") if isinstance(data, dict) else None
     _retry_selector(model, image, review, items, strips, extra, usage)
     record_state_readings(review, targets, items, strips)
+
+
+def _confirmed_plate(review, targets, key, text):
+    """远景的相反挂牌需有第二次、同一阀门的可读文字，不能借用邻阀标牌。"""
+    signs = set()
+    for fact in review["observations"]:
+        if fact.get("kind") != "reading" or not fact.get("readable"):
+            continue
+        owners = [k for k, t in targets.items() if t["part"] == "控制阀"
+                  and contains_detail(fact["bbox"], _expand(t["bbox"]))]
+        if owners == [key] and re.search("牌|标识", fact["text"]) and not re.search("模糊|不清|无法|并非", fact["text"]):
+            signs.update(re.findall("常[开闭]", fact["text"]))
+    return signs == {text}
 
 
 def record_state_readings(review, targets, items, strips):
@@ -338,6 +362,12 @@ def record_state_readings(review, targets, items, strips):
                         local_pose, reading = reading.text, None
                 else:
                     reading = valve_reading(row) if label == VALVE else mode_reading(row, strips.get(key))
+            if reading and reading.state == "supported" and _small_valve(target) and "，挂牌为" in reading.text:
+                pose, sign = reading.text.split("，挂牌为", 1)
+                if not _confirmed_plate(review, targets, key, sign):
+                    # 保留读到的姿态，不能将未证实的冲突反过来当作正常。
+                    reading = Reading("uncertain", pose)
+                    review.setdefault("unverifiedPlates", []).append(key)
             readings[key] = reading
             review["stateReadings"].append({"id":key, **target, "raw":row,
                                             "localPose": local_pose,

@@ -1,5 +1,6 @@
 """供水状态与分支选择的反例均来自视觉条件，不依据文件名或样本编号。"""
 import json
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -144,6 +145,55 @@ def test_closed_valve_without_plate_does_not_invent_conflict():
                   uncertain=[], labels=[VALVE], verdict="不合规")
     _, report = render_evidence(review, "消防供水设施")
     assert "疑似关闭" in report and "挂牌不符" not in report
+
+
+@pytest.mark.parametrize("position,expected", [
+    ([.12, .12, .18, .17], "supported"),
+    ([.7, .7, .8, .75], "uncertain"),
+    (None, "uncertain"),
+])
+def test_distant_plate_must_belong_to_valve(position, expected):
+    observations = [] if not position else [
+        dict(id="plate", text="阀门挂牌为常闭", kind="reading", readable=True, bbox=position)]
+    review = dict(captureContext="onsite", observations=observations, checks=[], suggestions=[])
+    targets = {"T1": dict(part="控制阀", bbox=[.1, .1, .2, .2])}
+    row = lever(id="T1", axis="horizontal", tip="right", relation="parallel", plate="常闭")
+    record_state_readings(review, targets, [row], {})
+    assert review["checks"][0]["state"] == expected
+    assert "开启" in review["stateReadings"][0]["result"]
+    if expected == "uncertain":
+        assert review["unverifiedPlates"] == ["T1"]
+        assert not review["checks"][0]["evidence_ids"]
+
+
+def test_state_read_and_appearance_overlap_without_double_count(monkeypatch):
+    from backend.modules.inspection import evidence_gate as gate
+
+    # 用屏障确认两个读图任务实际重叠，不依赖机器快慢或睡眠时长。
+    started = Barrier(2, timeout=5)
+    model = Mock()
+
+    def answer(data, tokens):
+        return SimpleNamespace(content=json.dumps(data), usage={"total_tokens": tokens})
+
+    def read_states(*args):
+        started.wait()
+        targets = {"T1": dict(part="控制阀", bbox=[.1, .1, .5, .6])}
+        return targets, {}, {}, answer({"items": [lever(id="T1")]}, 5)
+
+    def invoke(*args):
+        if model.invoke.call_count == 1:
+            return answer({"parts": [{"part": "控制阀", "bbox": [.1, .1, .5, .6]}]}, 2)
+        started.wait()
+        return answer({"capture_context": "onsite"}, 3)
+
+    monkeypatch.setattr(gate, "read_states", read_states)
+    monkeypatch.setattr(gate, "review_gaps", lambda *args: ({"checks": []}, {"total_tokens": 7}))
+    model.invoke.side_effect = invoke
+    _, _, audit, usage = gate.review_image_evidence(
+        model, "image", "water_supply", "消防供水设施", "", {}, parallel_states=True)
+    assert audit["parallelStates"] and VALVE in audit["labels"]
+    assert usage == {"total_tokens": 17} and model.invoke.call_count == 2
 
 
 @pytest.mark.parametrize("fields,expected", [

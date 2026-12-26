@@ -12,8 +12,8 @@ from backend.modules.inspection.check_plan import CHECKS, PREFIXES, build_check_
 from backend.modules.inspection.labels import BRANCH_LABELS, APPEARANCE_LABELS, INTERNAL_LABELS
 from backend.modules.inspection.evidence_gate import render_evidence, review_image_evidence, validate_evidence
 from backend.modules.inspection.image_evidence import image_review_content, normalized_box, conflicting_facility_evidence
-from backend.modules.inspection.intent import resolve_intent
-from backend.modules.inspection.facility_checks import EXTENDED_TYPES, EXTENDED_LABELS, STATE_CUES
+from backend.modules.inspection.intent import resolve_intent, secondary_subject
+from backend.modules.inspection.facility_checks import EXTENDED_TYPES, EXTENDED_LABELS, PIN, STATE_CUES, WIRING
 from backend.modules.inspection.output_formatter import format_public_report
 
 
@@ -165,8 +165,8 @@ def test_grounded_route_accepts_specific_equipment_and_preserves_anchor(monkeypa
     assert resolve_intent(model, "", "image", detections={})[0].inspection_type == "unknown"
 
 
-@pytest.mark.parametrize("first_available", [True, False])
-def test_pipeline_applies_evidence_gate_after_legacy_report_rules(monkeypatch, first_available):
+@pytest.mark.parametrize("first_available, local_review", [(True, False), (False, False), (True, True)])
+def test_pipeline_applies_evidence_gate_after_legacy_report_rules(monkeypatch, first_available, local_review):
     from backend.modules.inspection import pipeline
     from backend.modules.inspection.intent import IntentResult
     monkeypatch.setenv("YOLO_MODE", "unified")
@@ -179,6 +179,7 @@ def test_pipeline_applies_evidence_gate_after_legacy_report_rules(monkeypatch, f
     draft = "检查范围：灭火器\n结论：合规\n可见依据：指针清晰位于绿色区域\n隐患标签：无"
     agent = object.__new__(pipeline.InspectionAgent)
     agent.settings = SimpleNamespace(max_output_chars=2000)
+    agent.local_review = local_review
     agent.model = Mock(invoke=Mock(return_value=SimpleNamespace(content=draft, usage={})))
     if not first_available:
         agent.model.invoke.side_effect = ConnectionError("local model offline")
@@ -194,7 +195,75 @@ def test_pipeline_applies_evidence_gate_after_legacy_report_rules(monkeypatch, f
     assert "指针清晰位于绿色区域" not in state["report"]
     assert state["trace"]["stages"][-1]["name"] == "image_evidence_gate"
     agent.judge_model.invoke.assert_not_called()
-    agent.model.invoke.assert_called_once()
+    if local_review:
+        agent.model.invoke.assert_not_called()
+        assert state["raw_report"] == ""
+        assert not any(s["name"] == "qwen_first" for s in state["trace"]["stages"])
+        assert state["yolo"] == raw
+    else:
+        agent.model.invoke.assert_called_once()
+
+
+@pytest.mark.parametrize("text,complete,width,expected", [
+    ("压把保险销孔为空，未插销", True, 1000, True),
+    ("压把保险销孔为空", False, 1000, False),
+    ("压把保险销孔为空", True, 60, False),
+    ("压把处未见保险销", True, 1000, False),
+    ("压把保险销孔并非为空", True, 1000, False),
+])
+def test_missing_pin_needs_a_clear_empty_slot(text, complete, width, expected):
+    obs = observation(text=text, kind="absence", coverage_complete=complete)
+    data = review(obs=[obs], checks=[check(PIN, coverage_complete=complete)], capture_context="onsite")
+    raw = {"subjectBox": [0, 0, .6, 1], "imageWidth": width, "imageHeight": 1000}
+    assert bool(validate_evidence(data, [PIN], raw)["labels"]) == expected
+    raw["detections"] = [dict(className="灭火器/保险装置", bboxNorm=obs["bbox"], confidence=.92)]
+    assert not validate_evidence(data, [PIN], raw)["labels"]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("安全出口标志灯进线口导线未穿管，导线裸露", True),
+    ("应急灯进线口旁边电线未穿管且外露", False),
+    ("应急灯进线口导线未穿管但未见裸露", False),
+    ("应急灯进线口导线未穿管", False),
+    ("应急灯进线口保护管连续，无导线外露", False),
+])
+def test_wiring_requires_exposed_wiring_at_same_lamp(text, expected):
+    data = review(obs=[observation(text=text)], checks=[check(WIRING)], capture_context="onsite")
+    assert bool(validate_evidence(data, [WIRING], {"subjectBox": [0, 0, .6, 1]})["labels"]) == expected
+    data["capture_context"] = "product"
+    assert not validate_evidence(data, [WIRING], {"subjectBox": [0, 0, .6, 1]})["labels"]
+
+
+def test_second_subject_requires_a_separate_and_specific_identity():
+    primary = {"bbox_format": "norm1000", "evidence_bbox": [0, 0, .5, .6]}
+    lamp = dict(inspection_type="emergency_lighting", identity_status="confirmed", confidence=.94,
+                evidence_bbox=[600, 20, 980, 500], distinguishing_evidence="安全出口标志灯")
+    assert secondary_subject("fire_detector", {**primary, "secondary": lamp}, {})["bbox"][0] == .6
+    for invalid in (dict(confidence=.3), dict(confidence=True), dict(identity_status="uncertain"),
+                    dict(evidence_bbox=[100, 100, 300, 300]), dict(distinguishing_evidence="普通吸顶灯"),
+                    dict(distinguishing_evidence="未见安全出口标志"), dict(inspection_type=["sprinkler"])):
+        assert not secondary_subject("fire_detector", {**primary, "secondary": {**lamp, **invalid}}, {})
+
+
+def test_two_subjects_share_inference_but_not_evidence():
+    spray, = EXTENDED_LABELS["sprinkler"]
+    lamp = dict(branch="emergency_lighting", bbox=[.6, .1, 1, .7])
+    raw = {"subjectBox": [0, 0, .5, .6], "imageWidth": 800, "imageHeight": 800}
+    a = observation(text="喷头感温元件裸露，无包裹")
+    b = observation(id="lamp", text="应急灯进线口导线未穿管，导线外露", bbox=[.7, .2, .9, .4])
+    data = review([a, b], [check(spray, state="refuted"), check(WIRING, evidence_ids=["lamp"])],
+                  capture_context="onsite")
+    model = Mock()
+    model.invoke.return_value = SimpleNamespace(content=json.dumps(data), usage={"total_tokens": 100})
+    _, public, audit, usage = review_image_evidence(
+        model, "image", "sprinkler", "洒水喷头", "", raw, secondary=lamp)
+    assert audit["labels"] == [WIRING] and audit["verdict"] == "不合规"
+    assert "应急照明" in public and audit["checkPlan"]["secondary"] == lamp
+    model.invoke.assert_called_once()
+    assert usage == {"total_tokens": 100} and "checkAnchors" not in raw
+    b["bbox"] = a["bbox"]
+    result = validate_evidence(data, [spray, WIRING], {**raw, "checkAnchors": {WIRING: lamp["bbox"]}})
+    assert result["uncertain"] == [WIRING] and not result["labels"]
 
 
 def test_unrelated_empty_area_cannot_prove_missing_water_gun():

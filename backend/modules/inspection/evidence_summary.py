@@ -8,6 +8,8 @@ from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE
 
 # 同一张图有多个证据缺口时，优先给出一条最有帮助的补拍指引，不把疑点写成隐患。
 CAPTURE_HINTS = (
+    ("保险装置", "压把处保险销是否在位", "拍清压把两侧和保险销孔"),
+    ("线路未穿管", "灯具接线的保护情况", "拍清灯具进线口和相连管槽"),
     ("压力指示", "压力表指针所指色区", "正对表盘拍清指针尖端和色带"),
     ("阀门关闭|控制阀关闭", "阀门开关状态", "近拍阀位指示，并保留对应管路"),
     ("栓口方向", "栓口朝向", "从侧前方拍清栓口和箱体背板"),
@@ -57,7 +59,7 @@ def _missing_detail(review, scope):
             target = "、".join(p for p in rule.parts if p in parts)
             return f"照片无法确认{target}的细节。", "请" + rule.capture + "。"
         return "照片未覆盖完整检查范围。", "请补拍该供水设备全貌。"
-    if review.get("detailLimit") and SPRINKLER in missing:
+    if review.get("detailLimits", {}).get(SPRINKLER) and SPRINKLER in missing:
         return "可见洒水喷头，但感温元件细节不清，无法确认有无涂覆或包裹。", "请近拍喷头支架、溅水盘和感温元件。"
     for pattern, subject, action in CAPTURE_HINTS:
         if any(re.search(pattern, label) for label in missing):

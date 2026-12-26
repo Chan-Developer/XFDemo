@@ -1,4 +1,4 @@
-from backend.modules.inspection.facility_checks import EXTENDED_LABELS
+from backend.modules.inspection.facility_checks import EXTENDED_LABELS, PIN
 
 INTERNAL_LABELS = [
     "室内消火栓手轮缺失",
@@ -34,6 +34,7 @@ OUTDOOR_HYDRANT_LABELS = [
 ]
 
 FIRE_EXTINGUISHER_LABELS = [
+    PIN,
     "灭火器缺失或数量不足",
     "灭火器压力指示异常",
     "灭火器压力指示器不可辨",

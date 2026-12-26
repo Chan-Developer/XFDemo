@@ -112,6 +112,9 @@ def matches_supply(label, positive, fact):
         return False
     if positive and label == RUST and re.search("吊架|支架|螺栓|污垢|轻微|少量|局部锈迹", text):
         return False
+    if (positive and label == RUST and re.search("多处|各处|多部位|多段|(?:管道|管路)[及和、]阀门", text)
+            and not re.search("左|右|上部|下部|接缝|弯头|法兰", text)):
+        return False
     if (positive and label == RUST and re.search("局部|部分区域|零星|点状", text)
             and not re.search("严重|明显|大面积|成片|穿孔", text)):
         return False

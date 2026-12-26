@@ -11,7 +11,9 @@ from typing import Any
 from backend.modules.inspection.availability import ComponentError, invoke_required
 from backend.modules.inspection.facility_checks import EXTENDED_TYPES
 from backend.modules.inspection.utils import strip_reasoning, trim_output
-from backend.modules.inspection.image_evidence import candidate_regions, image_review_content, review_box, conflicting_facility_evidence
+from backend.modules.inspection.image_evidence import (
+    candidate_regions, conflicting_facility_evidence, image_review_content, review_box, same_subject,
+)
 from backend.modules.inspection.parser import extract_json_object
 
 
@@ -98,6 +100,35 @@ def explicit_intent(value: str | None) -> IntentResult | None:
     return IntentResult(mapped, 1.0, scope, "用户显式指定检测类型", "explicit")
 
 
+# 只有这些局部专项的所有检查项都强制绑定主体框；不允许把场景级判断套到第二个区域。
+DETAIL_IDENTITIES = {
+    "fire_detector": r"进烟孔|进烟口|感烟格栅",
+    "sprinkler": r"溅水盘|感温元件|玻璃球|喷头支架",
+    "emergency_lighting": r"应急双头灯|双头应急灯|出口标志|疏散指示|安全出口|应急照明标识",
+}
+
+
+def secondary_subject(primary, grounding, detections):
+    extra = grounding.get("secondary")
+    if primary not in DETAIL_IDENTITIES or not isinstance(extra, dict):
+        return None
+    branch = extra.get("inspection_type")
+    evidence = extra.get("distinguishing_evidence")
+    confidence = extra.get("confidence")
+    if (not isinstance(branch, str) or branch not in DETAIL_IDENTITIES or branch == primary
+            or extra.get("identity_status") != "confirmed" or type(confidence) not in (float, int)
+            or not .8 <= confidence <= 1 or not isinstance(evidence, str)
+            or not re.search(DETAIL_IDENTITIES[branch], evidence)
+            or re.search("未见|不确定|疑似|可能|无法|看不清|没有|并非", evidence)):
+        return None
+    box = review_box(extra.get("evidence_bbox"), extra.get("bbox_format", grounding.get("bbox_format")))
+    anchor = grounding.get("evidence_bbox")
+    if (not box or not anchor or same_subject(box, anchor) or same_subject(anchor, box)
+            or conflicting_facility_evidence(branch, box, detections)):
+        return None
+    return {"branch": branch, "bbox": box, "confidence": confidence, "identity": evidence[:100]}
+
+
 def build_intent_messages(query: str, image: str | None, detections: dict | None = None) -> list[dict[str, Any]]:
     _ = query
     prompt = INTENT_PROMPT
@@ -156,6 +187,10 @@ def build_intent_messages(query: str, image: str | None, detections: dict | None
             '请逐一与原图核对，可以否定候选，不以置信度高低直接决定类别。'
             '注意顶棚上的红色件也可能是喷头玻璃球或保护帽。探测器须见感烟格栅、进烟孔等结构；'
             '喷头须见支架、溅水盘或感温元件。颜色和圆形轮廓不足以区分两者。'
+            'emergency_lighting须见双头应急灯或清晰的疏散指示、应急照明标识，普通灯不算。'
+            '仅当探测器、喷头、应急灯具中有两种明确可辨且位置分离，保留主要设备，'
+            '另给secondary对象，包含同格式的inspection_type、identity_status、confidence、'
+            'distinguishing_evidence及evidence_bbox（灯具包含进线口），否则省略secondary。'
         )
     if image and detections is not None:
         return [{"role": "user", "content": image_review_content(image, prompt, detections)}]
@@ -297,6 +332,7 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                     return resolved, meta
                 return IntentResult("unknown", 0.0, "unknown", "设施类型证据相互冲突，需补拍标牌或完整主体后确认", "image_conflict"), meta
             return parsed, {"latencyMs": latency_ms, "usage": response.usage, "error": "",
+                            "secondary": secondary_subject(parsed.inspection_type, grounding, detections),
                             "grounding": {"bbox": grounding.get("evidence_bbox"),
                                           "distinguishingEvidence": grounding.get("distinguishing_evidence")}}
         unknown = IntentResult(

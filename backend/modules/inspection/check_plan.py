@@ -1,5 +1,6 @@
 """由已确认的设施和检查范围检索现场检查项。候选框只用于选取细节图。"""
 import re
+from backend.modules.inspection.facility_checks import PIN, WIRING
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES
 
 from backend.modules.inspection.image_evidence import candidate_regions, normalized_box, same_subject
@@ -8,6 +9,7 @@ from backend.modules.inspection.visual_claims import BEND, BLUR, COVER, DOUBT, I
 
 # 按训练集组件全名区分同名零件，同一系统内的喷头、报警阀和探测器也不能互相代证。
 PREFIXES = {
+    "emergency_lighting": ("消防应急照明和疏散指示系统/",),
     "indoor_hydrant": ("室内消火栓/",),
     "outdoor_hydrant": ("室外消火栓/",),
     "fire_extinguisher": ("灭火器/",),
@@ -23,6 +25,8 @@ PREFIXES = {
 
 # 名称用于选图，问题用于取证；异常是否成立仍由独立的证据校验决定。
 CHECKS = {
+    PIN: (("保险装置", "提压把"), "在压把销孔找保险销。仅完整无遮挡、明确销孔为空才报缺失，铅封、拉环不可见不等于销缺失。"),
+    WIRING: (("灯具",), "从应急灯具进线口追踪同一段接线。明确保护管或线槽中断且有裸露导线才报告，不能借用附近普通线缆。"),
     "室内消火栓手轮缺失": (("手轮",), "检查栓体上方的手轮及连接处，区分阀杆与手轮。"),
     "室内消火栓栓口方向错误": (("消防接口",), "对照箱体背板看栓口轴线，垂直向外还是朝左、朝右？不能只看拍摄方向。"),
     "室内消火栓无消防水带": (("消防水带",), "查折叠或盘卷的织物水带，不要把细软管当水带。"),
@@ -45,7 +49,7 @@ CHECKS = {
     "灭火器喷管或压把缺失损坏": (("喷管", "提压把", "喷嘴"), "分别核对喷管和压把，两者都清晰完整才能排除。"),
     "灭火器瓶体明显破损或锈蚀": (("瓶体",), "核对筒体破损和锈迹，不把污渍当锈蚀。"),
     "灭火器被遮挡或取用受限": (("瓶体", "车架"), "查前方取用路径和阻挡物。"),
-    "水泵接合器操作区域被遮挡": (("本体", "接口", "手轮"), "核对实际操作面及接近路径。"),
+    "水泵接合器操作区域被遮挡": (("本体", "接口", "手轮"), "描述什么物体实际挡住哪个接口、手轮或操作路径；周围有绿植不等于操作受阻。"),
     "水泵接合器现场标志缺失": (("本体", "铭牌"), "回看现场标志及文字，不以铭牌替代现场标志。拍不清文字不等于缺失。"),
     **{label: (rule.parts, rule.question) for label, rule in SUPPLY_RULES.items()},
     "报警管路阀门关闭": (("报警管路",), "沿报警支管定位阀门，读取该阀的开关标记。"),
@@ -116,6 +120,8 @@ def check_questions(items):
     for item in items:
         label = item["label"]
         line = f"{label}：{item['question']}"
+        if "subjectBox" in item:
+            line += f"本项只查第二设备（原图归一化框{item['subjectBox']}），不能借用主设备的证据。"
         if label in CONDITIONAL:
             _, area, target = CONDITIONAL[label]
             if label == BEND:

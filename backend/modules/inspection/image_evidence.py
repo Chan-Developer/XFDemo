@@ -179,7 +179,13 @@ def image_review_content(image: str, prompt: str, result: dict | None = None, *,
         names = {name for item in checks for name in item["components"]}
         source = result or {}
         anchor = normalized_box(source.get("focusBox") or source.get("subjectBox"))
-        regions = [r for r in regions if r["name"] in names and (not anchor or same_subject(r["bbox"], anchor))]
+        owners = {name: item.get("subjectBox", anchor) for item in checks for name in item["components"]}
+        regions = [r for r in regions if r["name"] in owners
+                   and (not owners[r["name"]] or same_subject(r["bbox"], owners[r["name"]]))]
+        # 第二设备可以由原图独立识别。没有组件候选时也提供其原图裁剪，不伪造检测分数。
+        extra = next((item["subjectBox"] for item in checks if "subjectBox" in item), None)
+        if extra:
+            regions.insert(0, {"name": "第二设备", "bbox": extra})
         if "supplyRegions" in (result or {}):
             # 原图定位是核验线索，不伪造 YOLO 置信度或修改前端检测框数量。
             regions = [{"name": r["part"], "bbox": r["bbox"]} for r in result["supplyRegions"]
@@ -193,7 +199,7 @@ def image_review_content(image: str, prompt: str, result: dict | None = None, *,
     if original is None:
         return parts
     # Small identity/reading regions receive priority. Crops never invent resolution.
-    priority = ("压力指示器", "铭牌", "状态转换开关", "点型火灾探测器", "洒水喷头/", "消防水枪", "控制柜", "接合器/本体")
+    priority = ("第二设备", "压力指示器", "保险装置", "铭牌", "状态转换开关", "点型火灾探测器", "洒水喷头/", "消防水枪", "控制柜", "接合器/本体")
     def crop_order(item):
         name = item["name"]
         if name.endswith(("转换开关细节", "灯排", "报警管路控制阀")):
