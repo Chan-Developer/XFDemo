@@ -17,7 +17,7 @@ def health():
     return jsonify(
         {
             "status": "running",
-            "provider": "aliyun-compatible-openai",
+            "provider": "local" if settings.local_review else "aliyun-compatible-openai",
             "configured": not missing,
             "missing": missing,
             "base_url": settings.base_url,

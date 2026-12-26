@@ -3,8 +3,10 @@ from dataclasses import replace
 from typing import Any, Callable
 
 from backend.infrastructure.ai.model_client import create_model_client
-from backend.infrastructure.vision.yolo_detector import run_yolo_detection
 from backend.infrastructure.vision.unified import project_result
+from backend.modules.inspection.availability import (
+    LOCAL, REVIEW, heartbeat, invoke_required, missing_configuration, require_configuration, require_ready,
+)
 from backend.modules.inspection.facility_checks import EXTENDED_TYPES
 from backend.modules.inspection.evidence_gate import review_image_evidence
 from backend.modules.inspection.messages import (
@@ -37,6 +39,7 @@ from backend.config.settings import get_settings
 from backend.modules.inspection.trace import build_trace_summary, trace_stage
 from backend.modules.inspection.registry import get_branch
 from backend.modules.inspection.intent import resolve_intent
+from backend.modules.inspection.router import detect_required as run_yolo_detection
 from backend.modules.inspection.router import resolve_yolo_route, route_trace_payload
 from backend.modules.inspection.types import InspectionState, Settings
 from backend.modules.inspection.utils import normalize_image, strip_reasoning, trim_output
@@ -216,14 +219,14 @@ class InspectionAgent:
                              for key in set(route_review_usage) | set(description_usage)}
                     stages.append(trace_stage("facility_review", "设施专项核验", description_started,
                                               usage=description_usage, output=report,
-                                              status="warn" if evidence_review["error"] or not evidence_review["observations"] else "ok",
+                                              status="warn" if evidence_review["verdict"] == "无法判断" or evidence_review["uncertain"] else "ok",
                                               evidenceReview=evidence_review))
                     emit_progress(progress_callback, stage="analysis", status="complete", label="设施专项核验完成")
                     return {**prepared, "inspection_type": intent.inspection_type,
                             "inspection_name": intent.display_name, "task": "facility_checks",
                             "raw_report": report, "structured_report": structured, "report": report,
                             "usage": usage, "yolo": raw,
-                            "trace": {"version": "image-evidence-v4", "inspectionType": intent.inspection_type,
+                            "trace": {"version": "image-evidence-v8", "inspectionType": intent.inspection_type,
                                       "inspectionName": intent.display_name, "stages": stages,
                                       "summary": {"final": {"scope": intent.display_name, "verdict": evidence_review["verdict"],
                                                             "labels": evidence_review["labels"]}},
@@ -356,19 +359,7 @@ class InspectionAgent:
             inspectionType=branch.key,
         )
         stage_started = time.perf_counter()
-        try:
-            first = self.model.invoke(prepared["messages"])
-        except Exception as exc:
-            # The independent image reviewer can still inspect the original.
-            # Never fabricate an initial verdict when the local model is down.
-            stages.append(trace_stage("qwen_first", "初检服务不可用", stage_started,
-                                      status="warn", error=type(exc).__name__, usage={}))
-            emit_progress(progress_callback, stage="analysis", status="complete",
-                          label="已转入独立图像核验", detail="初检服务不可用，直接核验原图证据")
-            return self._finish_grounded_report(
-                prepared, branch, route_meta, yolo_result, "", "",
-                expected_scope, stages, route_review_usage, pipeline_started, progress_callback,
-            )
+        first = invoke_required(self.model, prepared["messages"], LOCAL)
         raw_report = trim_output(strip_reasoning(first.content), self.settings.max_output_chars)
         # 多段报告中取主要报告
         raw_report = pick_primary_structured_report(raw_report)
@@ -462,7 +453,7 @@ class InspectionAgent:
                 yolo_result=yolo_result,
                 branch_key=branch.key,
             )
-            reviewed = self.judge_model.invoke(judge_messages)
+            reviewed = invoke_required(self.judge_model, judge_messages)
             reviewed_text = trim_output(strip_reasoning(reviewed.content), self.settings.max_output_chars)
             formatted_review = guarded_format_judge_json(
                 reviewed_text,
@@ -524,7 +515,7 @@ class InspectionAgent:
                 final_report,
                 yolo_result=yolo_result,
             )
-            operation_result = self.direction_model.invoke(operation_messages)
+            operation_result = invoke_required(self.direction_model, operation_messages)
             operation_text = trim_output(
                 strip_reasoning(operation_result.content),
                 self.settings.max_output_chars,
@@ -569,7 +560,7 @@ class InspectionAgent:
                 final_report,
                 missing_review_candidates,
             )
-            verify_result = self.judge_model.invoke(verify_messages)
+            verify_result = invoke_required(self.judge_model, verify_messages)
             verify_text = trim_output(strip_reasoning(verify_result.content), self.settings.max_output_chars)
             verify_data = parse_missing_equipment_verify(verify_text)
             updated_report = apply_missing_equipment_visibility_review(final_report, verify_data, missing_review_candidates)
@@ -599,7 +590,7 @@ class InspectionAgent:
                 specialist_context_report,
                 final_report,
             )
-            bend_result = self.direction_model.invoke(bend_messages)
+            bend_result = invoke_required(self.direction_model, bend_messages)
             bend_text = trim_output(strip_reasoning(bend_result.content), self.settings.max_output_chars)
             bend_data = parse_bend_verify(bend_text)
             updated_report = apply_bend_review(final_report, bend_data)
@@ -634,7 +625,7 @@ class InspectionAgent:
                 final_report,
                 yolo_result=yolo_result,
             )
-            direction_result = self.direction_model.invoke(direction_messages)
+            direction_result = invoke_required(self.direction_model, direction_messages)
             direction_text = trim_output(strip_reasoning(direction_result.content), self.settings.max_output_chars)
             direction_data = parse_outlet_direction_verify(direction_text)
             updated_report = apply_outlet_direction_review(final_report, direction_data)
@@ -685,15 +676,16 @@ class InspectionAgent:
         final_report, public_report, evidence_review, evidence_usage = review_image_evidence(
             self.evidence_model, prepared["image"], branch.key, expected_scope,
             final_report, {**route_meta.get("unifiedResult", yolo_result), "subjectBox": route_meta.get("subjectBox")},
+            detail_model=self.model,
         )
         usage = merge_usage(usage, evidence_usage)
         stages.append(trace_stage(
             "image_evidence_gate", "最终图像证据核验", stage_started,
-            status="warn" if evidence_review["error"] or evidence_review["uncertain"] else "ok",
+            status="warn" if evidence_review["verdict"] == "无法判断" or evidence_review["uncertain"] else "ok",
             output=report_fields_for_trace(final_report), evidenceReview=evidence_review, usage=evidence_usage,
         ))
         trace = {
-            "version": "image-evidence-v4",
+            "version": "image-evidence-v8",
             "inspectionType": prepared["inspection_type"],
             "inspectionName": branch.name,
             "stages": stages,
@@ -741,13 +733,35 @@ def merge_usage(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
 _agent_cache: tuple[Settings, InspectionAgent] | None = None
 
 
-def get_agent() -> InspectionAgent:
+def _configured_agent(settings: Settings) -> InspectionAgent:
     global _agent_cache
-    settings = get_settings()
     if _agent_cache and _agent_cache[0] == settings:
-        return _agent_cache[1]
-    agent = InspectionAgent(settings)
-    _agent_cache = (settings, agent)
+        agent = _agent_cache[1]
+    else:
+        agent = InspectionAgent(settings)
+        _agent_cache = (settings, agent)
+    return agent
+
+
+def inspection_heartbeat() -> dict:
+    settings = get_settings()
+    missing = missing_configuration(settings)
+    if missing:
+        local = None if LOCAL in missing else create_model_client(settings, provider=settings.first_provider)
+        judge = None if REVIEW in missing else create_model_client(
+            settings, provider=settings.judge_provider, api_key=settings.judge_api_key,
+            base_url=settings.judge_base_url, model=settings.judge_model)
+        return heartbeat(local, judge, settings.local_review)
+    agent = _configured_agent(settings)
+    return heartbeat(agent.model, agent.evidence_model, settings.local_review)
+
+
+def get_agent() -> InspectionAgent:
+    settings = get_settings()
+    require_configuration(settings)
+    agent = _configured_agent(settings)
+    # 只缓存客户端，不缓存可用状态。流式请求发送首字节前也必须通过检查。
+    require_ready(agent.model, agent.evidence_model, settings.local_review)
     return agent
 
 

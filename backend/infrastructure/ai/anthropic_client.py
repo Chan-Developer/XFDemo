@@ -19,6 +19,10 @@ class AnthropicMessagesClient:
             kwargs["base_url"] = self.base_url
         self.client = anthropic.Anthropic(**kwargs)
 
+    def is_ready(self) -> bool:
+        client = self.client.with_options(timeout=2.5, max_retries=0)
+        return any(item.id == self.model for item in client.models.list().data)
+
     def invoke(self, messages: list[dict[str, Any]]) -> ModelResult:
         response = self.client.messages.create(
             model=self.model,

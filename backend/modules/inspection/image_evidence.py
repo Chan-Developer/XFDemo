@@ -20,18 +20,45 @@ def normalized_box(value):
     return box if box[0] < box[2] and box[1] < box[3] else None
 
 
-def candidate_regions(result: dict | None) -> list[dict]:
+def review_box(box, units):
+    """只转换显式声明的千分制，不按图像尺寸猜测单位。"""
+    if units == "norm1000":
+        if not isinstance(box, list) or not all(type(v) is int and 0 <= v <= 1000 for v in box):
+            return None
+        box = [v / 1000 for v in box]
+    elif units not in (None, "norm1"):
+        return None
+    return normalized_box(box)
+
+
+def same_subject(box, anchor):
+    """细部允许落在主体内，不能引用旁边物体或覆盖整张图的泛化框。"""
+    x1, y1, x2, y2 = box
+    a, b, c, d = anchor
+    overlap = max(0, min(x2, c) - max(x1, a)) * max(0, min(y2, d) - max(y1, b))
+    return overlap >= 0.4 * (x2 - x1) * (y2 - y1)
+
+
+def candidate_regions(result: dict | None, include_review: bool = False) -> list[dict]:
     candidates = []
-    for item in (result or {}).get("detections") or []:
+    rows = list((result or {}).get("detections") or [])
+    if include_review:
+        rows.extend((result or {}).get("reviewCandidates") or [])
+    for item in rows:
+        only = item.get("reviewOnly") is True
+        if only and not include_review:
+            continue
         box = normalized_box(item.get("bboxNorm"))
         name = str(item.get("className") or item.get("label") or "")
         try:
             confidence = float(item.get("confidence", 0))
         except (TypeError, ValueError):
             continue
-        if not box or not name or not math.isfinite(confidence) or confidence < 0.2:
+        floor = 0.12 if only else (0.17 if item.get("viewVotes") in (1, 2) else 0.20)
+        if not box or not name or not math.isfinite(confidence) or confidence < floor:
             continue
-        candidates.append({"name": name, "bbox": [round(v, 4) for v in box], "confidence": round(confidence, 4)})
+        candidates.append({"name": name, "bbox": [round(v, 4) for v in box], "confidence": round(confidence, 4),
+                           **({"reviewOnly": True} if only else {})})
     candidates.sort(key=lambda item: item["confidence"], reverse=True)
     # Keep distinct component types ahead of repeated instances of one class.
     seen, distinct, repeated = set(), [], []
@@ -63,6 +90,11 @@ def conflicting_facility_evidence(branch: str, subject_box, result: dict | None)
         if detectors and not any(overlaps(r["bbox"]) for r in detectors):
             return branch  # Same class name, but the VLM is describing a different object.
     names = {r["name"] for r in regions if overlaps(r["bbox"])}
+    # 喷头和探测器均为小目标，只比较同一位置上的强候选，不让远处其他设备改写路由。
+    if branch == "sprinkler" and "火灾自动报警系统/点型火灾探测器" in names:
+        return "fire_detector"
+    if branch == "fire_detector" and any("/洒水喷头/" in name for name in names):
+        return "sprinkler"
     connector = {"消防水泵接合器/本体", "消防水泵接合器/消防接口"}
     outdoor = {"室外消火栓/消火栓栓体", "室外消火栓/消防接口"}
     supply = {"消防供配电/消防设备控制柜", "消防供水设施/水泵控制柜/手动自动状态转换开关"}
@@ -78,17 +110,58 @@ def conflicting_facility_evidence(branch: str, subject_box, result: dict | None)
     return None
 
 
-def image_review_content(image: str, prompt: str, result: dict | None = None) -> list[dict]:
-    regions = candidate_regions(result)
-    text = prompt + "\n候选区域（可能误检；不可直接当作事实）：" + json.dumps(regions, ensure_ascii=False)
-    parts = [{"type": "image_url", "image_url": {"url": image}}, {"type": "text", "text": text}]
+def _open_image(image: str):
     if not image.startswith("data:"):
-        return parts
+        return None
     try:
-        original = Image.open(io.BytesIO(base64.b64decode(image.partition(",")[2], validate=True)))
-        original.load()
-        original = original.convert("RGB")
+        with Image.open(io.BytesIO(base64.b64decode(image.partition(",")[2], validate=True))) as original:
+            return original.convert("RGB")
     except (ValueError, OSError, Image.DecompressionBombError):
+        return None
+
+
+def dial_crops(image: str, regions: list[dict]):
+    """表盘单独阅读，不在裁剪图上叠字、绘框或传入上次读数。"""
+    original = _open_image(image)
+    if original is None:
+        return
+    w, h = original.size
+    for region in regions:
+        x, y, right, bottom = region["bbox"]
+        width, height = (right - x) * w, (bottom - y) * h
+        if min(width, height) < 32:
+            continue
+        margin = max(width, height) * 0.15
+        crop = original.crop((max(0, round(x * w - margin)), max(0, round(y * h - margin)),
+                              min(w, round(right * w + margin)), min(h, round(bottom * h + margin))))
+        crop.thumbnail((700, 700))
+        if max(crop.size) < 420:
+            size = tuple(round(a * 420 / max(crop.size)) for a in crop.size)
+            crop = crop.resize(size, Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        crop.save(buf, "JPEG", quality=95)
+        yield region["bbox"], "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def image_review_content(image: str, prompt: str, result: dict | None = None, *, include_review=False,
+                         checks=None, close_up=False) -> list[dict]:
+    regions = candidate_regions(result, include_review)
+    if checks is not None:
+        # 只把该主体、该检查项的候选作为局部提示；原始全图始终保留。
+        names = {name for item in checks for name in item["components"]}
+        anchor = normalized_box((result or {}).get("subjectBox"))
+        regions = [r for r in regions if r["name"] in names and (not anchor or same_subject(r["bbox"], anchor))]
+        if "supplyRegions" in (result or {}):
+            # 原图定位是核验线索，不伪造 YOLO 置信度或修改前端检测框数量。
+            regions = [{"name": r["part"], "bbox": r["bbox"]} for r in result["supplyRegions"]
+                       if r["part"] in names]
+            regions.sort(key=lambda r: r["name"] not in ("控制阀", "压力表", "控制柜"))
+    text = prompt + "\n候选区域（可能误检；不可直接当作事实）：" + json.dumps(regions, ensure_ascii=False)
+    if any(item.get("reviewOnly") for item in regions):
+        text += "标记reviewOnly的区域仅供定向回看，未从原图确认不得认定存在、缺失或异常。"
+    parts = [{"type": "image_url", "image_url": {"url": image}}, {"type": "text", "text": text}]
+    original = _open_image(image)
+    if original is None:
         return parts
     # Small identity/reading regions receive priority. Crops never invent resolution.
     priority = ("压力指示器", "铭牌", "状态转换开关", "点型火灾探测器", "洒水喷头/", "消防水枪", "控制柜", "接合器/本体")
@@ -100,6 +173,10 @@ def image_review_content(image: str, prompt: str, result: dict | None = None) ->
                               min(width, math.ceil(x2 * width) + 8), min(height, math.ceil(y2 * height) + 8)))
         native_size = crop.size
         crop.thumbnail((768, 768))
+        if close_up and max(native_size) < 320:
+            # 仅改变补核时的展示尺寸，证据校验仍使用原图坐标和原始像素。
+            scale = min(8, 320 / max(native_size))
+            crop = crop.resize(tuple(round(v * scale) for v in native_size), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
         crop.save(buffer, format="JPEG", quality=92)
         parts.extend([

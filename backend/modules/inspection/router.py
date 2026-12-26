@@ -6,6 +6,7 @@ from dataclasses import asdict
 from typing import Any, Callable
 
 from backend.infrastructure.vision.yolo_detector import run_yolo_detection
+from backend.modules.inspection.availability import ComponentUnavailable, YOLO, record_call
 from backend.modules.inspection.intent import IntentResult
 from backend.infrastructure.vision.unified import project_result
 
@@ -128,6 +129,21 @@ def _unknown_intent(evidence: str, source: str = "yolo_router") -> IntentResult:
     )
 
 
+def detect_required(image: str, task: str) -> dict[str, Any]:
+    try:
+        result = run_yolo_detection(image, task=task)
+    except Exception as exc:
+        record_call(YOLO, False)
+        raise ComponentUnavailable(YOLO) from exc
+    # 空框列表是有效结果；未运行、失败或缺少检测结果则不得继续。
+    if (not isinstance(result, dict) or not result.get("enabled") or result.get("reason")
+            or result.get("skipped") or not isinstance(result.get("detections"), list)):
+        record_call(YOLO, False)
+        raise ComponentUnavailable(YOLO)
+    record_call(YOLO, True)
+    return result
+
+
 def resolve_yolo_route(
     image: str | None,
     query: str = "",
@@ -137,9 +153,7 @@ def resolve_yolo_route(
     started = time.perf_counter()
     probes: list[dict[str, Any]] = []
     if os.getenv("YOLO_MODE", "legacy") == "unified" and image:
-        raw = run_yolo_detection(image, task="unified")
-        if not raw.get("enabled") or raw.get("reason"):
-            raise RuntimeError("组件识别服务不可用，请稍后重试：" + str(raw.get("reason") or "未启用"))
+        raw = detect_required(image, task="unified")
         raw["detectorMode"] = "unified"
         raw["modelType"] = "unified_components"
         raw["modelScope"] = "组件识别"
@@ -185,7 +199,7 @@ def resolve_yolo_route(
             detail=detail,
         )
         probe_started = time.perf_counter()
-        result = run_yolo_detection(image, task=task)
+        result = detect_required(image, task=task)
         duration_ms = int((time.perf_counter() - probe_started) * 1000)
         matched, score, reason = _route_match(task, result)
         probe = {

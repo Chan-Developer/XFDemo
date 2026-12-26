@@ -8,6 +8,9 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 VERDICT_LABELS = {
+    "suspected": "疑似隐患",
+    "partial": "部分可核验",
+    "screened": "未发现明显隐患",
     "qualified": "合格",
     "unqualified": "不合格",
     "unknown": "无法判断",
@@ -79,7 +82,7 @@ def normalize_report_document(document: dict[str, Any] | None) -> dict[str, Any]
     if verdict in VERDICT_CODES:
         verdict = VERDICT_CODES[verdict]
     if verdict not in VERDICT_LABELS:
-        raise ValueError("检测结论必须为合格、不合格、无法判断或未开展合规判定")
+        raise ValueError("检测结论必须为" + "、".join(VERDICT_LABELS.values()))
 
     normalized = {
         "schemaVersion": SCHEMA_VERSION,

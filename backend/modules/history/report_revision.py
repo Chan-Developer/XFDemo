@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from backend.config.paths import INSPECTION_HISTORY_DIR
 from backend.modules.history.report_document import (
+    VERDICT_LABELS,
     changed_report_fields,
     default_review_note,
     normalize_report_document,
@@ -88,6 +89,32 @@ def _model_document(record: dict[str, Any]) -> dict[str, Any]:
     return parse_report_document(record.get("response") or "")
 
 
+def _screening_view(record: dict[str, Any], verdict: str) -> dict[str, Any] | None:
+    """从最终核验记录提取只读展示字段。旧报告没有逐项数据时仍按原文展示。"""
+    stages = (record.get("trace") or {}).get("stages") or []
+    for stage in reversed(stages):
+        if stage.get("superseded"):
+            continue
+        data = (stage.get("evidenceReview") or {}).get("screening")
+        if not data:
+            continue
+        if not data.get("facility") or data.get("result") != VERDICT_LABELS[verdict]:
+            return None
+        items = data.get("findings") or []
+        fields = ("category", "description", "detail", "action")
+        if not isinstance(items, list) or (verdict == "suspected") != bool(items):
+            return None
+        if any(not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in fields)
+               for item in items):
+            return None
+        return {
+            "facility": data["facility"],
+            "findings": [{k: item[k] for k in fields} for item in items],
+            "notes": data.get("notes", []),
+        }
+    return None
+
+
 def report_revision_state(
     record: dict[str, Any],
     revisions: list[dict[str, Any]] | None = None,
@@ -103,6 +130,12 @@ def report_revision_state(
         latest.get("document") if latest else model_document
     )
     changed_from_model = changed_report_fields(model_document, effective_document)
+    # 展示数据不写回修订稿、不参与哈希。改判、改正文或改建议后以人工原文为准。
+    screening = _screening_view(record, model_document["verdict"])
+    if screening:
+        model_document["screening"] = screening
+        if set(changed_from_model) <= {"regulations"}:
+            effective_document["screening"] = screening
     return {
         "modelReportDocument": model_document,
         "modelResponse": record.get("response") or render_report_document(model_document),

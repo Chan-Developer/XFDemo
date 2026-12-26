@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { fileToBase64 } from '@/api'
 
 const emit = defineEmits(['upload', 'remove'])
+defineProps({ fill: Boolean })
 
 const isDragging = ref(false)
 const preview = ref(null)
@@ -37,7 +38,7 @@ const processFile = async (file) => {
   try {
     const base64 = await fileToBase64(file)
     preview.value = base64
-    emit('upload', base64)
+    emit('upload', base64, file.name)
   } catch (error) {
     console.error('图片处理失败:', error)
   }
@@ -54,10 +55,12 @@ const removeImage = () => {
   }
   emit('remove')
 }
+
+defineExpose({ clear: removeImage })
 </script>
 
 <template>
-  <div class="uploader">
+  <div class="uploader" :class="{ 'uploader--fill': fill }">
     <input
       ref="fileInput"
       type="file"
@@ -186,6 +189,32 @@ const removeImage = () => {
   width: 100%;
   max-height: 400px;
   object-fit: contain;
+}
+
+.uploader--fill {
+  min-height: 0;
+  container-type: size;
+}
+
+.uploader--fill .uploader__preview,
+.uploader--fill .uploader__dropzone,
+.uploader--fill .uploader__image {
+  height: 100%;
+  max-height: none;
+}
+
+.uploader--fill .uploader__dropzone {
+  padding: 8px;
+}
+
+@container (height < 150px) {
+  .uploader__icon,
+  .uploader__hint {
+    display: none;
+  }
+  .uploader__text {
+    margin: 0;
+  }
 }
 
 .uploader__remove {

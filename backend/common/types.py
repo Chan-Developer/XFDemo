@@ -32,6 +32,7 @@ class Settings:
     direction_review_api_key: str | None = None
     direction_review_base_url: str | None = None
     direction_review_model: str | None = None
+    local_review: bool = False
 
 
 @dataclass(frozen=True)

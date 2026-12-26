@@ -124,6 +124,17 @@ def _enabled() -> bool:
     return os.getenv("YOLO_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+def detector_ready() -> bool:
+    # YOLO 是按请求启动的子进程，没有常驻端口。推理是否成功仍须检查实际返回。
+    if not _enabled() or not os.access(YOLO_PYTHON, os.X_OK) or not YOLO_INFER_SCRIPT.is_file():
+        return False
+    if os.getenv("YOLO_MODE", "legacy") == "unified":
+        weights = [Path(os.getenv("YOLO_UNIFIED_WEIGHTS", ""))]
+    else:
+        weights = [INTERNAL_WEIGHTS, APPEARANCE_WEIGHTS, OUTDOOR_HYDRANT_WEIGHTS, FIRE_EXTINGUISHER_WEIGHTS]
+    return all(path.is_file() and os.access(path, os.R_OK) for path in weights)
+
+
 def _empty_result(enabled: bool = False, reason: str = "", task: str = "internal_components") -> dict[str, Any]:
     labels = _class_labels_for_task(task)
     model_task = _normalize_model_task(task)
@@ -340,6 +351,8 @@ def run_yolo_detection(image: str | None, task: str = "auto") -> dict[str, Any]:
                 "--imgsz", str(int(os.getenv("YOLO_UNIFIED_IMGSZ", "1280")) if model_task == "unified" else DEFAULT_IMGSZ),
                 "--device", device,
             ]
+            if model_task == "unified" and os.getenv("YOLO_DUAL_VIEW", "1") == "1":
+                cmd.append("--dual-view")
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=DEFAULT_TIMEOUT, check=False)
             except subprocess.TimeoutExpired:
@@ -374,12 +387,15 @@ def run_yolo_detection(image: str | None, task: str = "auto") -> dict[str, Any]:
                 "classesFile": str(CLASSES_FILE) if model_task == "internal_components" else "model.names",
                 "classes": list(class_labels.values()),
                 "confThreshold": payload.get("confThreshold", DEFAULT_CONF),
+                "detectionMode": "dual_view" if "--dual-view" in cmd else "single_view",
                 "imgsz": payload.get("imgsz", DEFAULT_IMGSZ),
                 "device": device,
                 "attemptedDevices": attempted_devices,
                 "imageWidth": payload.get("imageWidth", 0),
                 "imageHeight": payload.get("imageHeight", 0),
-                "detections": detections if model_task == "unified" else suppress_overlapping_detections(detections),
+                "detections": ([d for d in detections if not d.get("reviewOnly")] if model_task == "unified"
+                               else suppress_overlapping_detections(detections)),
+                "reviewCandidates": [d for d in detections if d.get("reviewOnly")],
                 "rawDetectionCount": len(detections),
                 "reason": "",
             }

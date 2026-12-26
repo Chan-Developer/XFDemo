@@ -1,7 +1,12 @@
 <script setup>
 import { computed } from 'vue'
+import { BookOpen, ChevronDown, CircleCheck } from 'lucide-vue-next'
+import ReportDetail from './ReportDetail.vue'
+import { verdictLabels } from './verdict'
 
 const props = defineProps({
+  image: String,
+  imageName: String,
   document: {
     type: Object,
     default: null
@@ -15,13 +20,6 @@ const props = defineProps({
     default: false
   }
 })
-
-const verdictLabels = {
-  qualified: '合格',
-  unqualified: '不合格',
-  unknown: '无法判断',
-  not_assessed: '未开展合规判定'
-}
 
 const parseText = (text) => {
   const lines = String(text || '').split(/\r?\n/)
@@ -50,152 +48,222 @@ const parseText = (text) => {
 }
 
 const report = computed(() => props.document || parseText(props.text))
-const verdictText = computed(() => verdictLabels[report.value?.verdict] || '无法判断')
-const verdictClass = computed(() => ({
-  qualified: 'report-viewer__badge--qualified',
-  unqualified: 'report-viewer__badge--unqualified',
-  unknown: 'report-viewer__badge--unknown'
-}[report.value?.verdict] || 'report-viewer__badge--unknown'))
+const screening = computed(() => report.value.screening)
+const findings = computed(() => screening.value?.findings || [])
+const clear = computed(() => report.value.verdict === 'screened')
+const inconclusive = computed(() => ['unknown', 'partial'].includes(report.value.verdict))
+const status = computed(() => {
+  if (findings.value.length) return `发现 ${findings.value.length} 项疑似隐患`
+  return verdictLabels[report.value.verdict] || '无法判断'
+})
+const title = computed(() => props.imageName || screening.value?.facility || '检测结论')
+const regulations = computed(() => {
+  const text = report.value.regulations?.trim()
+  return ['未引用具体条款。', '该功能建设中'].includes(text) ? '' : text
+})
+// 编辑过正文的报告不再带逐项数据，严格展示人工填写的原文。
+const advice = computed(() => {
+  if (findings.value.length) return (screening.value.notes || []).join('\n')
+  if (clear.value && report.value.recommendations === '本次未发现需整改的问题。') return ''
+  return report.value.recommendations
+})
 </script>
 
 <template>
   <div class="report-viewer">
-    <section class="report-viewer__section report-viewer__section--primary">
-      <div class="report-viewer__heading">
-        <span class="report-viewer__index">01</span>
-        <h3>检测结论</h3>
-        <span :class="['report-viewer__badge', verdictClass]">{{ verdictText }}</span>
-        <span v-if="revised" class="report-viewer__revised">已人工修订</span>
+    <header class="report-viewer__summary">
+      <img v-if="image" :src="image" alt="" width="44" height="44" />
+      <div class="report-viewer__source">
+        <strong :title="title">{{ title }}</strong>
+        <small v-if="revised">已人工修订</small>
+        <small v-else-if="imageName && !findings.length && screening">{{ screening.facility }}</small>
       </div>
-      <p>{{ report.conclusion }}</p>
+      <span class="report-viewer__badge" :data-verdict="report.verdict">{{ status }}</span>
+    </header>
+
+    <section v-for="(finding, i) in findings" :key="i" class="finding">
+      <h3><span>{{ i + 1 }}</span>{{ screening.facility }}</h3>
+      <div class="finding__type">{{ finding.category }}</div>
+      <p class="finding__description">{{ finding.description }}</p>
+      <ReportDetail v-if="finding.detail" title="图片内容" :text="finding.detail" />
+      <ReportDetail title="整改建议" :text="finding.action" action />
     </section>
 
-    <section class="report-viewer__section">
-      <div class="report-viewer__heading">
-        <span class="report-viewer__index report-viewer__index--neutral">02</span>
-        <h3>涉及法律法规</h3>
-      </div>
-      <p>{{ report.regulations }}</p>
-    </section>
-
-    <section class="report-viewer__section">
-      <div class="report-viewer__heading">
-        <span class="report-viewer__index report-viewer__index--neutral">03</span>
-        <h3>整改建议</h3>
-      </div>
-      <p>{{ report.recommendations }}</p>
-    </section>
+    <template v-if="!findings.length">
+      <p v-if="clear" class="report-viewer__clear">
+        <CircleCheck :size="18" />{{ report.conclusion }}
+      </p>
+      <ReportDetail v-else :title="report.verdict === 'unknown' ? '核验情况' : '图片内容'"
+                    :text="report.conclusion" />
+    </template>
+    <ReportDetail v-if="advice" action :text="advice"
+                  :title="findings.length || clear ? '维护建议' : inconclusive ? '核验建议' : '整改建议'" />
+    <details v-if="regulations" class="report-viewer__law">
+      <summary>
+        <BookOpen :size="16" />法律法规详情<ChevronDown :size="16" />
+      </summary>
+      <p>{{ regulations }}</p>
+    </details>
   </div>
 </template>
 
 <style scoped>
 .report-viewer {
-  color: #242424;
+  color: #25312f;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
 }
 
-.report-viewer__section {
-  padding: 24px 0;
-  border-top: 1px solid #ececec;
-}
-
-.report-viewer__section:first-child {
-  padding-top: 4px;
-  border-top: 0;
-}
-
-.report-viewer__heading {
+.report-viewer__summary {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 0 0 14px;
+  border-bottom: 1px solid #e6ebe9;
+}
+.report-viewer__summary img {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 7px;
+}
+.report-viewer__source {
+  flex: 1 1 90px;
   min-width: 0;
-  margin-bottom: 14px;
 }
-
-.report-viewer__heading h3 {
-  margin: 0;
-  font-size: 20px;
-  line-height: 1.35;
-  letter-spacing: 0;
+.report-viewer__source strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.45;
+  font-size: 15px;
 }
-
-.report-viewer__index {
-  display: inline-grid;
-  width: 34px;
-  height: 34px;
-  place-items: center;
-  flex: 0 0 auto;
-  border-radius: 6px;
-  background: #ef3b39;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 700;
+.report-viewer__source small {
+  display: block;
+  color: #626f6a;
+  margin-top: 2px;
 }
-
-.report-viewer__index--neutral {
-  background: #f0f1f3;
-  color: #4c4f55;
-}
-
-.report-viewer__badge,
-.report-viewer__revised {
-  display: inline-flex;
-  align-items: center;
-  min-height: 28px;
-  padding: 4px 10px;
-  border-radius: 999px;
+.report-viewer__badge {
+  background: #eff2f4;
+  color: #505f69;
+  border-radius: 20px;
   font-size: 13px;
+  line-height: 20px;
   font-weight: 650;
+  padding: 4px 11px;
 }
-
-.report-viewer__badge--qualified {
-  background: #edf8f1;
-  color: #237a45;
+.report-viewer__badge[data-verdict="suspected"] {
+  color: #fff;
+  background: #bd4d0c;
 }
-
-.report-viewer__badge--unqualified {
-  background: #fff0f0;
-  color: #c92f2d;
+.report-viewer__badge[data-verdict="unqualified"] {
+  color: #b12f2a;
+  background: #fff0ef;
 }
-
-.report-viewer__badge--unknown {
-  background: #f2f3f5;
-  color: #666a71;
+.report-viewer__badge[data-verdict="qualified"],
+.report-viewer__badge[data-verdict="screened"] {
+  color: #147153;
+  background: #e5f6ee;
 }
-
-.report-viewer__revised {
-  margin-left: auto;
-  background: #fff7e8;
-  color: #9a6817;
+.report-viewer__badge[data-verdict="partial"] {
+  color: #375c87;
+  background: #edf3fb;
 }
-
-.report-viewer__section p {
-  margin: 0;
-  white-space: pre-wrap;
+.finding {
+  padding-top: 16px;
+}
+.finding + .finding {
+  margin-top: 20px;
+  border-top: 1px solid #e6ebe9;
+}
+.finding h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   font-size: 17px;
-  line-height: 1.9;
-  color: #343434;
+  line-height: 1.45;
+  margin: 0;
 }
-
-@media (max-width: 640px) {
-  .report-viewer__section {
-    padding: 20px 0;
+.finding h3 span {
+  min-width: 26px;
+  text-align: center;
+  line-height: 24px;
+  font-size: 14px;
+  color: #a8440c;
+  background: #fff3e9;
+  border: 1px solid #f7d5b9;
+  border-radius: 6px;
+}
+.finding__type {
+  display: inline-block;
+  margin: 11px 0 6px;
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: #fff3e8;
+  color: #a34512;
+  font-size: 13px;
+  font-weight: 600;
+}
+.finding__description, .report-viewer__clear, .report-viewer__law p {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+.report-viewer__clear {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 0 10px;
+  color: #147153;
+}
+.report-viewer__clear svg {
+  flex: none;
+}
+.report-viewer__law {
+  margin-top: 14px;
+  border-radius: 7px;
+  background: #f0f5fb;
+}
+.report-viewer__law summary {
+  cursor: pointer;
+  list-style: none;
+  color: #315777;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  font-weight: 600;
+  font-size: 14px;
+}
+.report-viewer__law summary::-webkit-details-marker {
+  display: none;
+}
+.report-viewer__law summary svg:last-child {
+  margin-left: auto;
+}
+.report-viewer__law[open] summary svg:last-child {
+  transform: rotate(180deg);
+}
+.report-viewer__law p {
+  padding: 0 14px 14px;
+}
+@container (max-width: 380px) {
+  .report-viewer__source strong {
+    font-size: 14px;
+    word-break: break-all;
   }
-
-  .report-viewer__heading {
-    flex-wrap: wrap;
+  .report-viewer__badge {
+    font-size: 12px;
+    padding-inline: 8px;
   }
-
-  .report-viewer__heading h3 {
-    font-size: 18px;
-  }
-
-  .report-viewer__revised {
-    margin-left: 0;
-  }
-
-  .report-viewer__section p {
-    font-size: 16px;
-    line-height: 1.8;
+}
+@container (max-width: 300px) {
+  .report-viewer__source {
+    flex-basis: calc(100% - 54px);
   }
 }
 </style>

@@ -3,11 +3,19 @@ import threading
 
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
-from backend.modules.inspection.pipeline import get_agent
+from backend.modules.inspection.availability import ComponentError
+from backend.modules.inspection.pipeline import get_agent, inspection_heartbeat
 from backend.modules.inspection.utils import ndjson, strip_reasoning, trim_output
 from backend.modules.history.inspection_history import append_history
 
 inspection_bp = Blueprint("inspection", __name__)
+
+
+@inspection_bp.get("/inspection/status")
+def component_status():
+    response = jsonify(inspection_heartbeat())
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @inspection_bp.post("/chat")
@@ -21,6 +29,8 @@ def chat():
         trace = state.get("trace", {})
         history = append_history(data, report, usage, task=state.get("task", "auto"), yolo=yolo, trace=trace)
         return jsonify({"response": report, "usage": usage, "history": history, "yolo": yolo, "trace": trace})
+    except ComponentError as exc:
+        return jsonify({"error": str(exc)}), exc.status
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -33,6 +43,8 @@ def chat_stream():
     try:
         data = request.get_json(silent=True) or {}
         agent = get_agent()
+    except ComponentError as exc:
+        return jsonify({"error": str(exc)}), exc.status
     except Exception as exc:
         print(f"Stream setup error: {exc}")
         return jsonify({"error": str(exc)}), 500
@@ -50,6 +62,8 @@ def chat_stream():
                 events.put({"type": "state", "status": "started"})
                 state = agent.stream_checked(data, progress_callback=on_progress)
                 events.put({"type": "result", "state": state})
+            except ComponentError as exc:
+                events.put({"type": "error", "error": str(exc)})
             except Exception as exc:
                 events.put({"type": "worker_error", "error": str(exc)})
             finally:
@@ -63,6 +77,9 @@ def chat_stream():
                 event = events.get()
                 if event is completed:
                     break
+                if event.get("type") == "error":
+                    yield ndjson(event)
+                    return
                 if event.get("type") == "result":
                     state = event["state"]
                     continue

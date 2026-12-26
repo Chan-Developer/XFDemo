@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
@@ -97,13 +98,32 @@ def get_settings() -> Settings:
         direction_base_url = direction_base_url or judge_base_url or DEFAULT_BASE_URL
         direction_model = direction_model or judge_model or DEFAULT_MODEL
 
+    # 必须显式选择本机复核。配置不全时禁止回退到云端，专项复核也走同一路径。
+    local_review = env_bool("XF_LOCAL_REVIEW", "false")
+    if local_review:
+        first_base_url = first_env("FIRST_VL_API_BASE") or ""
+        first_model = first_env("FIRST_VL_MODEL") or ""
+        first_api_key = first_env("FIRST_VL_API_KEY")
+        try:
+            url = urlsplit(first_base_url)
+            if (url.scheme not in {"http", "https"} or url.hostname not in {"localhost", "127.0.0.1", "::1"}
+                    or url.username is not None or not url.port or url.query or url.fragment):
+                first_base_url = ""
+        except ValueError:
+            first_base_url = ""
+        first_provider = judge_provider = direction_provider = "openai"
+        direction_base_url = judge_base_url = first_base_url
+        direction_api_key = judge_api_key = first_api_key
+        direction_model = judge_model = first_model
+
     return Settings(
+        local_review=local_review,
         api_key=first_api_key,
-        base_url=first_base_url or DEFAULT_BASE_URL,
-        model=first_model or DEFAULT_MODEL,
+        base_url=first_base_url if local_review else first_base_url or DEFAULT_BASE_URL,
+        model=first_model if local_review else first_model or DEFAULT_MODEL,
         judge_api_key=judge_api_key,
-        judge_base_url=judge_base_url or DEFAULT_BASE_URL,
-        judge_model=judge_model or DEFAULT_MODEL,
+        judge_base_url=judge_base_url if local_review else judge_base_url or DEFAULT_BASE_URL,
+        judge_model=judge_model if local_review else judge_model or DEFAULT_MODEL,
         temperature=env_float("TEMPERATURE", "0.1"),
         top_p=env_float("TOP_P", "0.8"),
         max_tokens=env_int("MAX_TOKENS", "768"),

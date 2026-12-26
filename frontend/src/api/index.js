@@ -37,6 +37,8 @@ export const logoutAccount = () => api.post('/auth/logout')
 
 export const fetchCurrentUser = () => api.get('/auth/me')
 
+export const fetchInspectionStatus = signal => api.get('/inspection/status', { signal, timeout: 8000 })
+
 /**
  * 消防安全检测
  * @param {Object} params

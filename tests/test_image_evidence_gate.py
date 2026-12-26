@@ -7,6 +7,9 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
+from backend.modules.inspection.availability import ComponentUnavailable
+from backend.modules.inspection.check_plan import CHECKS, PREFIXES, build_check_plan
+from backend.modules.inspection.labels import BRANCH_LABELS, APPEARANCE_LABELS, INTERNAL_LABELS
 from backend.modules.inspection.evidence_gate import render_evidence, review_image_evidence, validate_evidence
 from backend.modules.inspection.image_evidence import image_review_content, normalized_box, conflicting_facility_evidence
 from backend.modules.inspection.intent import resolve_intent
@@ -49,7 +52,8 @@ def test_supported_anomaly_survives_another_uncertain_item():
     structured, public = render_evidence(result, "内部组件")
     assert "结论：不合规" in structured
     assert "棕色锈斑" in public
-    assert "待核验项目" in public
+    assert "待核验" not in public and MISSING not in public
+    assert "未验证设备运行功能" not in public
 
 
 @pytest.mark.parametrize("coverage", [False, "true", None])
@@ -106,11 +110,9 @@ def test_nonvisual_claims_do_not_reach_public_report(text):
 def test_review_failure_does_not_restore_draft_labels():
     model = Mock()
     model.invoke.side_effect = RuntimeError("not for user output")
-    structured, public, result, _ = review_image_evidence(
-        model, "image", "indoor_hydrant", "内部组件", f"隐患标签：{MISSING}", {})
-    assert "结论：无法判断" in structured
-    assert result["removedDraftLabels"] == [MISSING]
-    assert "not for user output" not in public
+    with pytest.raises(ComponentUnavailable) as failure:
+        review_image_evidence(model, "image", "indoor_hydrant", "内部组件", f"隐患标签：{MISSING}", {})
+    assert str(failure.value) == "后台组件「模型 3」未启动"
 
 
 def test_formatter_never_invents_visibility_from_yolo_or_empty_evidence():
@@ -182,6 +184,11 @@ def test_pipeline_applies_evidence_gate_after_legacy_report_rules(monkeypatch, f
         agent.model.invoke.side_effect = ConnectionError("local model offline")
     agent.judge_model = Mock(invoke=Mock(return_value=SimpleNamespace(content=draft, usage={})))
     agent.evidence_model = Mock(invoke=Mock(return_value=SimpleNamespace(content="not json", usage={})))
+    if not first_available:
+        with pytest.raises(ComponentUnavailable, match="后台组件「模型 2」未启动"):
+            agent.invoke({"image": "data:image/jpeg;base64,test"})
+        agent.evidence_model.invoke.assert_not_called()
+        return
     state = agent.invoke({"image": "data:image/jpeg;base64,test"})
     assert "结论：无法判断" in state["report"]
     assert "指针清晰位于绿色区域" not in state["report"]
@@ -243,11 +250,12 @@ def test_detector_identity_must_refer_to_the_small_detector_not_another_lamp():
 def test_json_retry_requires_a_fresh_valid_image_review():
     model = Mock()
     model.invoke.side_effect = [SimpleNamespace(content="invalid", usage={"total_tokens": 2}),
-                               SimpleNamespace(content=json.dumps(review()), usage={"total_tokens": 3})]
+                               SimpleNamespace(content=json.dumps(review()), usage={"total_tokens": 3}),
+                               SimpleNamespace(content='{"items":[]}', usage={"total_tokens": 4})]
     _, _, result, usage = review_image_evidence(model, "image", "indoor_hydrant", "内部组件", "", {})
     assert result["formatRetries"] == 1 and not result["error"]
     assert result["labels"] == [RUST]
-    assert usage["total_tokens"] == 5
+    assert usage["total_tokens"] == 9 and model.invoke.call_count == 3
 
 
 def test_soft_hose_is_not_evidence_that_fire_hose_is_present():
@@ -274,14 +282,21 @@ def test_extended_facility_enters_assessment_not_description(branch, monkeypatch
         IntentResult(branch, 0.95, "facility_checks", "已确认主体", "qwen_vl"), {"usage": {}}))
     agent = object.__new__(pipeline.InspectionAgent)
     agent.evidence_model = Mock()
-    agent.evidence_model.invoke.return_value = SimpleNamespace(content="{}", usage={})
+    # 供水专项只有在定位到所有检查部位时才会生成完整的检查表。
+    response = {}
+    if branch == "water_supply":
+        from backend.modules.inspection.water_supply import PARTS, RULES
+        response["parts"] = [{"part": part, "bbox": [.1, .2, .4, .6]} for part in PARTS]
+    agent.evidence_model.invoke.return_value = SimpleNamespace(content=json.dumps(response), usage={})
     state = agent.invoke({"image": "data:image/jpeg;base64,test"})
     assert state["task"] == "facility_checks"
     assert state["report"].startswith("一、检测结论：无法判断")
     assert "未开展合规判定" not in state["report"]
     evidence = state["trace"]["stages"][-1]["evidenceReview"]
     assert set(evidence["uncertain"]) == set(EXTENDED_LABELS[branch])
-    assert all(label in STATE_CUES for label in EXTENDED_LABELS[branch])
+    # 供水采用带部位、读数和定位约束的专项判据，不套通用正反关键词。
+    validators = RULES if branch == "water_supply" else STATE_CUES
+    assert set(EXTENDED_LABELS[branch]) <= validators.keys()
 
 
 @pytest.mark.parametrize("text,state,verdict", [
@@ -333,3 +348,133 @@ def test_coordinates_are_kept_in_trace_not_product_prose():
     result = validate_evidence(review(obs=[observation(text="主体区域[0.1,0.2,0.5,0.6]内箱底可见锈斑")]), [RUST], {})
     assert result["observations"][0]["bbox"] == [0.1, 0.2, 0.5, 0.6]
     assert "[0.1" not in render_evidence(result, "内部组件")[1]
+
+
+def _reply(data):
+    return SimpleNamespace(content=json.dumps(data, ensure_ascii=False), usage={"total_tokens": 3})
+
+
+def _focus_row(label, text, state="refuted", **kwargs):
+    return {"label": label, "state": state, "text": text, "kind": "visual",
+            "bbox": [110, 210, 490, 590], **kwargs}
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_review_only_rechecks_the_gap_and_preserves_first_pass(wrapped):
+    access, sign = EXTENDED_LABELS["water_pump_connector"]
+    first = review([observation(id="focus_0", text="操作区域无遮挡")],
+                   [check(access, state="refuted", evidence_ids=["focus_0"])], capture_context="onsite")
+    rows = [_focus_row(sign, "标志牌写有喷淋供水系统", kind="reading", readable=True),
+            _focus_row(access, "操作区域被阻挡", state="supported")]
+    model = Mock()
+    model.invoke.side_effect = [_reply(first), _reply({"items": rows} if wrapped else rows)]
+    _, report, result, usage = review_image_evidence(model, "original", "water_pump_connector", "水泵接合器", "", {})
+    assert model.invoke.call_count == 2 and usage["total_tokens"] == 6
+    content = model.invoke.call_args.args[0][0]["content"]
+    assert content[0]["image_url"]["url"] == "original"
+    assert sign in content[1]["text"] and access not in content[1]["text"]
+    assert result["followUp"]["resolved"] == [sign]
+    assert result["verdict"] == "合规" and not result["uncertain"]
+    assert len({o["id"] for o in result["observations"]}) == 2
+    assert "待核" not in report and "补拍" not in report
+
+
+@pytest.mark.parametrize("fragment", [
+    {"items": [_focus_row(MISSING, "水枪存放区域为空", "supported", kind="absence", coverage_complete=False)]},
+    {"items": [_focus_row(MISSING, "软管清晰可见")]},
+    {"items": [_focus_row(MISSING, "水枪在位")] * 2},
+    {"items": [_focus_row(MISSING, "水枪在位", bbox=[10, 10, 12, 1010])]},
+    {"unexpected": True},
+])
+def test_recheck_never_relaxes_evidence_requirements(fragment):
+    model = Mock()
+    model.invoke.side_effect = [_reply(review()), _reply(fragment)]
+    _, report, result, _ = review_image_evidence(model, "original", "indoor_hydrant", "内部组件", "", {})
+    assert result["labels"] == [RUST] and MISSING in result["uncertain"]
+    assert not result["followUp"]["resolved"]
+    assert "棕色锈斑" in report and MISSING not in report and "待核" not in report
+
+
+def test_same_place_conflict_and_incomplete_view_cannot_be_overruled():
+    first = review([observation(text="箱体表面无锈迹")], [], scope_complete=False)
+    model = Mock()
+    model.invoke.side_effect = [_reply(first), _reply([_focus_row(RUST, "箱体有锈迹", "supported")])]
+    _, report, result, _ = review_image_evidence(model, "image", "indoor_hydrant", "内部组件", "", {})
+    assert result["followUp"]["conflicts"] == [RUST] and not result["labels"]
+    assert "无法判断" in report and "待核" not in report and "箱体" in report and "栓口" not in report
+    assert all(label not in report for label in result["uncertain"])
+    assert len(report.split("\n\n")[0]) < 52
+
+
+def test_rechecked_partial_cannot_pass_even_when_all_items_resolved():
+    label = "疏散通道被占用堵塞"
+    model = Mock()
+    model.invoke.side_effect = [_reply(review([], [], scope_complete=False, capture_context="onsite")),
+                                _reply([_focus_row(label, "走廊通道畅通")])]
+    _, report, result, _ = review_image_evidence(model, "image", "evacuation_passage", "疏散通道", "", {})
+    assert not result["uncertain"] and "无法判断" in report
+
+
+def test_fully_verified_and_observation_only_do_not_recheck():
+    label = "疏散通道被占用堵塞"
+    model = Mock()
+    model.invoke.return_value = _reply(review([observation(text="通道畅通")],
+                                              [check(label, state="refuted")], capture_context="onsite"))
+    for only in (True, False):
+        _, report, result, _ = review_image_evidence(model, "image", "evacuation_passage", "疏散通道", "", {}, only)
+        assert "followUp" not in result and "待核" not in report
+        assert ("未开展合规判定" if only else "检测结论：未发现明显隐患") in report
+    assert model.invoke.call_count == 2
+
+
+def test_follow_up_service_failure_is_not_reported_as_an_image_problem():
+    model = Mock()
+    model.invoke.side_effect = [_reply(review()), TimeoutError()]
+    with pytest.raises(ComponentUnavailable):
+        review_image_evidence(model, "image", "indoor_hydrant", "内部组件", "", {})
+
+
+def test_plans_cover_every_scope_without_treating_missing_boxes_as_missing_parts():
+    assert set(PREFIXES) == set(BRANCH_LABELS)
+    assert set(CHECKS) == {k for labels in BRANCH_LABELS.values() for k in labels} - {"灭火器压力指示器不可辨"}
+    for scope, expected in (("箱体外观", APPEARANCE_LABELS), ("内部组件", INTERNAL_LABELS)):
+        plan = build_check_plan("indoor_hydrant", scope, {})
+        assert [row["label"] for row in plan] == expected
+        assert all(row["question"] and not row["components"] for row in plan)
+    assert build_check_plan("unknown", "", {}) == []
+
+
+def test_checks_do_not_borrow_same_named_outdoor_hydrant_part():
+    names = ["室外消火栓/消防接口", "室内消火栓/消防接口"]
+    plan = build_check_plan("indoor_hydrant", "内部组件", {"detections": [
+        {"className": name, "confidence": .8, "bboxNorm": [.1, .1, .9, .9]} for name in names]})
+    assert plan[0]["components"] == [names[1]]
+    assert all(names[0] not in row["components"] for row in plan)
+
+
+@pytest.mark.parametrize("width,expected", [(600, "无法判断"), (1800, "合规")])
+def test_original_sprinkler_pixels_and_scoped_follow_up(width, expected):
+    label, = EXTENDED_LABELS["sprinkler"]
+    name = "湿式自动喷水灭火系统/洒水喷头/下垂型喷头"
+    anchor = [.262, .475, .302, .529]
+    detections = {"imageWidth": width, "imageHeight": width * .75, "subjectBox": anchor,
+                  "detections": [{"className": name, "confidence": .59, "bboxNorm": anchor},
+                                 {"className": name, "confidence": .91, "bboxNorm": [.6, .1, .85, .3]},
+                                 {"className": "火灾自动报警系统/点型火灾探测器",
+                                  "confidence": .85, "bboxNorm": [.7, .2, .8, .3]}]}
+    model = Mock()
+    model.invoke.side_effect = [_reply(review([], [], capture_context="onsite")),
+                                _reply([_focus_row(label, "喷头感温元件裸露，无包裹", bbox=[252, 465, 312, 539])])]
+    _, report, result, _ = review_image_evidence(model, "image", "sprinkler", "洒水喷头", "", detections)
+    assert model.invoke.call_count == 2
+    for call in model.invoke.call_args_list:
+        prompt = call.args[0][0]["content"][1]["text"]
+        assert label in prompt and "溅水盘" in prompt and name in prompt
+        assert "点型火灾探测器" not in prompt and "0.91" not in prompt
+    assert result["verdict"] == expected and not result["labels"]
+    assert "待核" not in report and "未验证设备运行功能" not in report and label not in report
+    if width == 600:
+        assert result["detailLimit"]["width"] == 24 and result["followUp"]["remaining"] == [label]
+        assert "感温元件细节不清" in report
+    else:
+        assert result["followUp"]["resolved"] == [label] and "请近拍" not in report

@@ -1,8 +1,34 @@
+import base64
+import io
 from typing import Any
+from urllib.parse import urljoin
+from urllib.request import ProxyHandler, build_opener
+
+from PIL import Image, ImageOps
 
 from openai import OpenAI
 
 from backend.common.types import ModelDelta, ModelResult, Settings
+
+
+def _fit_image(part: dict, max_pixels: int) -> dict:
+    # 只缩放发往本机推理服务的副本；保留定位原图、裁剪坐标和历史记录。
+    if part.get("type") != "image_url":
+        return part
+    spec = part["image_url"]
+    url = spec["url"]
+    if not url.startswith("data:image/") or ";base64," not in url:
+        return part
+    with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as source:
+        scale = min(4096 / max(source.size), (max_pixels / (source.width * source.height)) ** 0.5)
+        if scale >= 1:
+            return part
+        source.thumbnail(tuple(max(1, int(n * scale)) for n in source.size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        ImageOps.exif_transpose(source).convert("RGB").save(buf, "JPEG", quality=95)
+    scaled = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return {**part, "image_url": {**spec, "url": scaled}}
+
 
 class QwenClient:
     def __init__(self, settings: Settings, *, api_key: str | None = None, base_url: str | None = None, model: str | None = None) -> None:
@@ -14,7 +40,25 @@ class QwenClient:
             raise RuntimeError("缺少 API Key，请在 .env 中配置模型 API Key")
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url)
 
+    def is_ready(self) -> bool:
+        client = self.client.with_options(timeout=2.5, max_retries=0)
+        if getattr(getattr(self, "settings", None), "local_review", False):
+            # 模型清单可能仍有缓存，同时检查 SGLang 引擎健康，不发生成请求。
+            with build_opener(ProxyHandler({})).open(urljoin(self.base_url, "/health"), timeout=2) as r:
+                if r.status != 200:
+                    return False
+        return any(item.id == self.model for item in client.models.list().data)
+
     def _params(self, messages: list[dict[str, Any]], stream: bool) -> dict[str, Any]:
+        if self.settings.local_review:
+            # 32K 上下文为文本和输出留余量，多图共享预算，单图可保留 4096 x 3072。
+            count = sum(p.get("type") == "image_url" for m in messages
+                        if isinstance(m.get("content"), list) for p in m["content"])
+            pixels = min(4096 * 3072, 20_000_000 // max(1, count))
+            messages = [
+                {**m, "content": [_fit_image(p, pixels) for p in m["content"]]}
+                if isinstance(m.get("content"), list) else m for m in messages
+            ]
         params: dict[str, Any] = {
             "model": self.model,
             "messages": messages,

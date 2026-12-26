@@ -3,6 +3,7 @@ import { ref, computed, onBeforeUnmount } from 'vue'
 import { Pencil } from 'lucide-vue-next'
 import { createInspectionRevision, inspectFireStream } from '@/api'
 import ImageUploader from '@/components/ImageUploader.vue'
+import ModelHeartbeat from '@/components/ModelHeartbeat.vue'
 import LoadingSpinner from '@/components/LoadingSpinner.vue'
 import ReportEditor from '@/components/report/ReportEditor.vue'
 import ReportViewer from '@/components/report/ReportViewer.vue'
@@ -11,10 +12,12 @@ import ReportViewer from '@/components/report/ReportViewer.vue'
 const FIXED_QUERY = '请帮我判断这张图片里面的消防栓存在的异常'
 
 const imageBase64 = ref('')
+const imageName = ref('')
+const uploader = ref(null)
+const activePane = ref('image')
 const result = ref('')
 const isLoading = ref(false)
 const error = ref('')
-const yoloResult = ref(null)
 const traceResult = ref(null)
 const progressEvents = ref([])
 const abortController = ref(null)
@@ -43,23 +46,12 @@ const scheduleStreamRender = () => {
   }, STREAM_RENDER_INTERVAL)
 }
 
-// 只需要有图片即可提交
+const heartbeat = ref(null)
+const modelBlocked = ref(false)
 const canSubmit = computed(() => {
-  return imageBase64.value && !isLoading.value
+  return imageBase64.value && !isLoading.value && !modelBlocked.value
 })
 
-const yoloDetections = computed(() => yoloResult.value?.detections || [])
-const yoloStatusText = computed(() => {
-  if (!yoloResult.value) return ''
-  if (!yoloResult.value.enabled) {
-    return '组件定位暂不可用'
-  }
-  const count = yoloDetections.value.length
-  return count
-    ? `识别到 ${count} 个组件目标`
-    : '未获得可靠组件定位，不代表组件缺失。'
-})
-const formatConfidence = (value) => `${Math.round((Number(value) || 0) * 100)}%`
 const traceStages = computed(() => traceResult.value?.stages || [])
 const traceIssues = computed(() => traceResult.value?.summary?.issues || [])
 const progressStages = [
@@ -120,13 +112,13 @@ const stageMainText = (stage) => {
   return `${output.verdict || '\u672a\u89e3\u6790\u7ed3\u8bba'} / ${(output.labels || []).join('\uff1b') || '\u65e0\u6807\u7b7e'}`
 }
 
-const handleImageUpload = (base64) => {
+const handleImageUpload = (base64, fileName) => {
   abortActiveRequest()
   imageBase64.value = base64
+  imageName.value = fileName
   // 清除之前的结果
   result.value = ''
   error.value = ''
-  yoloResult.value = null
   traceResult.value = null
   progressEvents.value = []
   historyRecord.value = null
@@ -137,10 +129,11 @@ const handleImageUpload = (base64) => {
 
 const handleImageRemove = () => {
   abortActiveRequest()
+  activePane.value = 'image'
   imageBase64.value = ''
+  imageName.value = ''
   result.value = ''
   error.value = ''
-  yoloResult.value = null
   traceResult.value = null
   progressEvents.value = []
   historyRecord.value = null
@@ -161,9 +154,9 @@ const handleSubmit = async () => {
 
   abortActiveRequest()
   isLoading.value = true
+  activePane.value = 'report'
   error.value = ''
   result.value = ''
-  yoloResult.value = null
   traceResult.value = null
   progressEvents.value = []
   historyRecord.value = null
@@ -190,7 +183,6 @@ const handleSubmit = async () => {
 
     cancelStreamRender()
     result.value = res.response
-    yoloResult.value = res.yolo || null
     traceResult.value = res.trace || null
     historyRecord.value = res.history || null
     if (historyRecord.value?.effectiveResponse) {
@@ -202,6 +194,7 @@ const handleSubmit = async () => {
     }
 
     cancelStreamRender()
+    heartbeat.value?.refresh()
     error.value = err.message || '检测失败，请重试'
   } finally {
     if (abortController.value === controller) {
@@ -209,20 +202,6 @@ const handleSubmit = async () => {
     }
     isLoading.value = false
   }
-}
-
-const handleReset = () => {
-  abortActiveRequest()
-  imageBase64.value = ''
-  result.value = ''
-  error.value = ''
-  yoloResult.value = null
-  traceResult.value = null
-  progressEvents.value = []
-  historyRecord.value = null
-  editingReport.value = false
-  revisionError.value = ''
-  revisionMessage.value = ''
 }
 
 const currentReportDocument = computed(() => (
@@ -282,17 +261,21 @@ onBeforeUnmount(() => {
     <div class="inspect__container container">
       <!-- Header -->
       <header class="inspect__header">
-        <h1 class="inspect__title">智能检测</h1>
-        <p class="inspect__subtitle">
-          上传消防栓图片，AI将自动分析并生成检测报告
-        </p>
+        <div>
+          <h1 class="inspect__title">智能检测</h1>
+          <p class="inspect__subtitle">消防设施识别与隐患核验</p>
+        </div>
+        <div class="inspect__switch" role="group" aria-label="检测视图">
+          <button :aria-pressed="activePane === 'image'" @click="activePane = 'image'">图片</button>
+          <button :aria-pressed="activePane === 'report'" @click="activePane = 'report'">报告</button>
+        </div>
+        <ModelHeartbeat ref="heartbeat" @blocked="modelBlocked = $event" />
       </header>
 
       <!-- Main Content -->
-      <div class="inspect__content">
+      <div class="inspect__content" :data-pane="activePane">
         <!-- Input Section -->
-        <div class="inspect__input-section">
-          <div class="inspect__card card">
+        <div class="inspect__input-section inspect__card card">
             <h2 class="inspect__card-title">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
                 <path d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14"
@@ -300,21 +283,14 @@ onBeforeUnmount(() => {
                 <path d="M14 8h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
                 <rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.5"/>
               </svg>
-              上传消防栓图片
+              上传消防设施图片
             </h2>
             <ImageUploader
+              ref="uploader"
+              fill
               @upload="handleImageUpload"
               @remove="handleImageRemove"
             />
-
-            <div class="inspect__hint">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                <path d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                      stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
-              <span>上传图片后，系统将自动检测消防栓存在的异常</span>
-            </div>
-          </div>
 
           <div class="inspect__actions">
             <button
@@ -339,7 +315,7 @@ onBeforeUnmount(() => {
             <button
               v-if="result || error"
               class="btn btn-secondary btn-lg"
-              @click="handleReset"
+              @click="uploader.clear()"
             >
               重新检测
             </button>
@@ -380,7 +356,7 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Result State -->
-            <div v-else-if="result || isLoading" class="inspect__result">
+            <div v-else-if="result || isLoading" :key="editingReport ? 'edit' : 'view'" class="inspect__result">
               <div v-if="isLoading && result" class="inspect__streaming-status">
                 <LoadingSpinner size="sm" />
                 <span>AI 正在流式生成检测报告...</span>
@@ -388,6 +364,7 @@ onBeforeUnmount(() => {
               <p v-if="revisionMessage && !editingReport" class="inspect__revision-message">{{ revisionMessage }}</p>
               <ReportEditor
                 v-if="editingReport && currentReportDocument && modelReportDocument"
+                class="inspect__editor"
                 :model-value="currentReportDocument"
                 :model-document="modelReportDocument"
                 :base-revision-id="latestRevisionId"
@@ -399,24 +376,12 @@ onBeforeUnmount(() => {
               <ReportViewer
                 v-else-if="result"
                 class="inspect__result-content"
+                :image="imageBase64"
+                :image-name="imageName"
                 :document="currentReportDocument"
                 :text="result"
                 :revised="hasReportCorrection"
               />
-              <div v-if="yoloResult" class="inspect__yolo-card">
-                <div class="inspect__yolo-head">
-                  <strong>组件识别</strong>
-                  <span>{{ yoloStatusText }}</span>
-                </div>
-                <div v-if="yoloDetections.length" class="inspect__yolo-list">
-                  <span
-                    v-for="item in yoloDetections"
-                    :key="`${item.className}-${item.confidence}-${item.bbox?.join('-')}`"
-                  >
-                    {{ item.className || item.label }} {{ formatConfidence(item.confidence) }}
-                  </span>
-                </div>
-              </div>
               <div v-if="false && traceResult" class="inspect__trace-card">
                 <div class="inspect__trace-head">
                   <strong>&#x672c;&#x6b21;&#x94fe;&#x8def;&#x8ffd;&#x8e2a;</strong>
@@ -497,7 +462,7 @@ onBeforeUnmount(() => {
                       stroke="currentColor" stroke-width="1.5"
                       stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
-              <p>上传消防栓图片后<br />检测报告将显示在这里</p>
+              <p>暂无检测报告</p>
             </div>
           </div>
         </div>
@@ -507,78 +472,59 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.inspect__yolo-card {
-  margin-top: 24px;
-  padding-top: 20px;
-  border-top: 1px solid #e5e7eb;
-}
-.inspect__yolo-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  margin-bottom: 12px;
-  font-size: 14px;
-}
-.inspect__yolo-head span {
-  color: #737373;
-  font-size: 12px;
-}
-.inspect__yolo-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-  gap: 8px 20px;
-  color: #525252;
-  font-size: 13px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
 .inspect {
-  padding: 104px 0 40px;
-  min-height: 100vh;
+  --panel-gap: clamp(12px, 2.3dvh, 20px);
+  padding: var(--panel-gap) 0 max(var(--panel-gap), env(safe-area-inset-bottom));
   background: var(--bg-secondary);
 }
 
+.inspect__container {
+  height: 100%;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--panel-gap);
+}
+
 .inspect__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
   text-align: left;
-  margin-bottom: 26px;
 }
 
 .inspect__title {
-  font-size: var(--font-size-3xl);
+  font-size: var(--font-size-2xl);
+  line-height: 1.3;
   font-weight: 700;
   color: var(--text-primary);
-  margin-bottom: 6px;
 }
 
 .inspect__subtitle {
+  margin-top: 4px;
   font-size: var(--font-size-sm);
   color: var(--text-secondary);
 }
 
-.inspect__content {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 20px;
+.inspect__switch {
+  display: none;
 }
 
-@media (min-width: 1024px) {
-  .inspect__content {
-    grid-template-columns: 1fr 1fr;
-    align-items: start;
-  }
+.inspect__content {
+  display: grid;
+  grid-template: minmax(0, 1fr) / repeat(2, minmax(0, 1fr));
+  gap: var(--panel-gap);
 }
 
 .inspect__input-section {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: var(--panel-gap);
 }
 
 .inspect__card {
-  padding: 24px;
+  padding: var(--panel-gap);
 }
 
 .inspect__card-title {
@@ -588,32 +534,16 @@ onBeforeUnmount(() => {
   font-size: var(--font-size-lg);
   font-weight: 600;
   color: var(--text-primary);
-  margin-bottom: var(--spacing-lg);
+  min-height: 32px;
 }
 
 .inspect__card-title svg {
   color: var(--color-primary);
 }
 
-.inspect__hint {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-sm);
-  margin-top: var(--spacing-lg);
-  padding: var(--spacing-md);
-  background: var(--color-primary-subtle);
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-sm);
-  color: var(--color-primary-dark);
-}
-
-.inspect__hint svg {
-  flex-shrink: 0;
-}
-
 .inspect__actions {
   display: flex;
-  gap: var(--spacing-md);
+  gap: 12px;
 }
 
 .inspect__submit {
@@ -625,15 +555,11 @@ onBeforeUnmount(() => {
   cursor: not-allowed;
 }
 
-.inspect__result-section {
-  position: sticky;
-  top: 88px;
-}
-
 .inspect__result-card {
-  min-height: 460px;
+  height: 100%;
   display: flex;
   flex-direction: column;
+  gap: var(--panel-gap);
 }
 
 .inspect__loading,
@@ -645,19 +571,24 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: var(--spacing-2xl);
+  min-height: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
 }
 
 .inspect__loading {
+  min-height: 100%;
   align-items: stretch;
   justify-content: flex-start;
-  padding: 6px 2px 2px;
   text-align: left;
 }
 
 .inspect-progress {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  padding: 20px;
+  padding: var(--panel-gap);
   border: 1px solid #eadfdd;
   border-radius: var(--radius-lg);
   background: #fcfbfa;
@@ -712,6 +643,8 @@ onBeforeUnmount(() => {
 
 .inspect-progress__steps {
   display: grid;
+  flex: 1;
+  grid-auto-rows: minmax(min-content, 1fr);
   gap: 0;
   margin: 18px 0 0;
   padding: 0;
@@ -723,7 +656,7 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr);
   gap: 12px;
-  min-height: 56px;
+  min-height: 50px;
   color: var(--text-tertiary);
 }
 
@@ -844,12 +777,43 @@ onBeforeUnmount(() => {
 .inspect__error p {
   color: var(--color-error);
   font-weight: 500;
+  max-height: 100%;
+  overflow: auto;
 }
 
 .inspect__result {
   flex: 1;
-  overflow-y: auto;
-  max-height: 680px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  container: report / size;
+}
+
+.inspect__editor {
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.inspect__editor :deep(.report-editor__segments) {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.inspect__editor :deep(.report-editor__segments span) {
+  padding: 0 4px;
+}
+
+@container report (width < 480px) {
+  .inspect__editor :deep(.report-editor__segments) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .inspect__editor :deep(.report-editor__button) {
+    padding-inline: 8px;
+    font-size: var(--font-size-sm);
+  }
 }
 
 .inspect__streaming-status {
@@ -868,13 +832,10 @@ onBeforeUnmount(() => {
 
 .inspect__report-heading {
   display: flex;
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-md);
-}
-
-.inspect__report-heading .inspect__card-title {
-  margin-bottom: 0;
 }
 
 .inspect__edit-report {
@@ -900,12 +861,8 @@ onBeforeUnmount(() => {
   color: var(--color-primary-dark);
 }
 
-.inspect__result-content {
-  margin-top: var(--spacing-lg);
-}
-
 .inspect__revision-message {
-  margin: var(--spacing-lg) 0 0;
+  margin-bottom: var(--panel-gap);
   padding: 10px 12px;
   border-left: 3px solid #d79b2e;
   background: #fff8eb;
@@ -984,9 +941,146 @@ onBeforeUnmount(() => {
   font-size: var(--font-size-xs);
 }
 
-@media (max-width: 1024px) {
-  .inspect__result-section {
-    position: static;
+/* 按面板可用高度收紧进度，不受浏览器工具栏、模型提示换行影响。 */
+@container report (height < 580px) {
+  .inspect-progress {
+    padding: 14px;
+  }
+  .inspect-progress__head {
+    padding-bottom: 12px;
+  }
+  .inspect-progress__steps {
+    margin-top: 12px;
+  }
+  .inspect-progress__metrics span {
+    padding: 6px 8px;
+  }
+}
+
+@container report (height < 510px) {
+  .inspect-progress__steps li {
+    min-height: 36px;
+  }
+  .inspect-progress__steps small {
+    display: none;
+  }
+}
+
+@container report (height < 410px) {
+  .inspect-progress {
+    padding: 10px;
+  }
+  .inspect-progress__head > div:last-child > span,
+  .inspect-progress__head p {
+    display: none;
+  }
+  .inspect-progress__head {
+    align-items: center;
+    padding-bottom: 6px;
+  }
+}
+
+@container report (height < 360px) {
+  .inspect-progress__steps {
+    display: flex;
+    align-items: center;
+    margin: 10px 0;
+  }
+  .inspect-progress__steps li {
+    display: flex;
+    align-items: center;
+    flex: 1;
+  }
+  .inspect-progress__steps li:last-child {
+    flex: none;
+  }
+  .inspect-progress__steps li:not(:last-child)::after {
+    inset: 50% 0 auto 28px;
+    width: auto;
+    height: 1px;
+  }
+  .inspect-progress__steps li > span:last-child {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+}
+
+@container report (height < 185px) {
+  .inspect-progress__metrics {
+    display: none;
+  }
+  .inspect-progress__steps {
+    margin: 5px 0 0;
+  }
+}
+
+@media (max-width: 800px) {
+  .inspect {
+    --panel-gap: 12px;
+  }
+  .inspect__title {
+    font-size: var(--font-size-xl);
+  }
+  .inspect__subtitle {
+    display: none;
+  }
+  .inspect__switch {
+    display: flex;
+    background: var(--bg-tertiary);
+    padding: 3px;
+    border-radius: var(--radius-lg);
+  }
+  .inspect__switch button {
+    width: 64px;
+    height: 32px;
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+    border-radius: var(--radius-md);
+  }
+  .inspect__switch button[aria-pressed="true"] {
+    color: var(--color-primary-dark);
+    font-weight: 600;
+    background: var(--bg-primary);
+    box-shadow: var(--shadow-sm);
+  }
+  .inspect__content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .inspect__content[data-pane="image"] .inspect__result-section,
+  .inspect__content[data-pane="report"] .inspect__input-section {
+    display: none;
+  }
+  .inspect__actions .btn {
+    padding-inline: 12px;
+    font-size: var(--font-size-sm);
+  }
+}
+
+@media (max-height: 540px) {
+  .inspect {
+    --panel-gap: 8px;
+  }
+  .inspect__subtitle,
+  .inspect__input-section .inspect__card-title {
+    display: none;
+  }
+  .inspect__input-section {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .inspect__actions .btn {
+    min-height: 38px;
+  }
+}
+
+@media (min-width: 570px) and (max-width: 800px) and (max-height: 480px) {
+  .inspect__header > div:first-child {
+    display: none;
+  }
+  .inspect__header :deep(.pulse) {
+    flex: 1;
   }
 }
 

@@ -25,6 +25,15 @@ def validate_public(base_url):
     import requests
     from backend.infrastructure.database.postgres import database_connection
 
+    # Resolve fixtures before creating a temporary production account.
+    source = json.loads(Path(os.environ['VALIDATION_SOURCE']).read_text())
+    branches = os.getenv('VALIDATION_BRANCHES', 'fire_extinguisher,fire_door,water_pump_connector')
+    samples = []
+    for branch in dict.fromkeys(value.strip() for value in branches.split(',')):
+        sample = next((row for row in source if row['branch'] == branch), None)
+        if not sample or not Path(sample['image']).is_file():
+            raise ValueError(f'No test image for branch: {branch!r}')
+        samples.append(sample)
     session = requests.Session()
     session.trust_env = False
     base_url = base_url.rstrip('/')
@@ -40,9 +49,8 @@ def validate_public(base_url):
         }, timeout=20)
         response.raise_for_status()
         user_id = response.json()['user']['id']
-        source = json.loads(Path(os.environ['VALIDATION_SOURCE']).read_text())
-        for branch in ('fire_extinguisher', 'fire_door', 'water_pump_connector'):
-            sample = next(row for row in source if row['branch'] == branch)
+        for sample in samples:
+            branch = sample['branch']
             payload = {'query': '检查图片中的消防设施', 'image': 'data:image/jpeg;base64,' +
                        base64.b64encode(Path(sample['image']).read_bytes()).decode()}
             started = time.monotonic()
@@ -56,6 +64,8 @@ def validate_public(base_url):
             done = next(event for event in events if event.get('type') == 'done')
             record = done['history']
             records.append(record['id'])
+            if not isinstance(done.get('response'), str) or not done['response'].strip():
+                raise ValueError(f'{branch}: detection finished with an empty report')
             assert done['yolo']['detectorMode'] == 'unified'
             assert done['trace']['inspectionType'] == branch
             for field in ('imageUrl', 'yoloImageUrl'):

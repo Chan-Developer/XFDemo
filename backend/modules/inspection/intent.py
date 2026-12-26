@@ -8,9 +8,10 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from backend.modules.inspection.availability import ComponentError, invoke_required
 from backend.modules.inspection.facility_checks import EXTENDED_TYPES
 from backend.modules.inspection.utils import strip_reasoning, trim_output
-from backend.modules.inspection.image_evidence import image_review_content, normalized_box, conflicting_facility_evidence
+from backend.modules.inspection.image_evidence import image_review_content, review_box, conflicting_facility_evidence
 from backend.modules.inspection.parser import extract_json_object
 
 
@@ -130,11 +131,13 @@ def build_intent_messages(query: str, image: str | None, detections: dict | None
         )
         prompt += (
             '\n另外必须输出 identity_status（confirmed或uncertain）、evidence_bbox '
-            '（主体在原图中的[x1,y1,x2,y2]归一化坐标，均须在0到1之间，禁止像素值、千分位或裁剪图坐标），'
+            '（主体在原图中的[x1,y1,x2,y2]千分制整数，0到1000，另给出"bbox_format":"norm1000"），'
             '以及 distinguishing_evidence（实际可见的区分依据）。'
             '接合器/室外消火栓、泵控制柜/报警控制器必须说明为何排除另一类型；'
             '不能区分则identity_status=uncertain并返回unknown。候选框标签只是提示，'
             '请逐一与原图核对，可以否定候选，不以置信度高低直接决定类别。'
+            '注意顶棚上的红色件也可能是喷头玻璃球或保护帽。探测器须见感烟格栅、进烟孔等结构；'
+            '喷头须见支架、溅水盘或感温元件。颜色和圆形轮廓不足以区分两者。'
         )
     if image and detections is not None:
         return [{"role": "user", "content": image_review_content(image, prompt, detections)}]
@@ -186,6 +189,19 @@ def rule_based_intent(query: str, explicit_task: str | None = None) -> IntentRes
     )
 
 
+def _passage_is_visible(evidence: str) -> bool:
+    """空地、桌椅间隙及顶棚不能单独证明主体是疏散通道。"""
+    exit_sign = r"安全出口|疏散指示|出口指示|逃生指示|疏散标志"
+    visible = re.sub(rf"(未见|没有|看不到|无)(明确|明显|清晰)?({exit_sign})", "", evidence)
+    if re.search(exit_sign, visible) or re.search(r"楼梯间|疏散楼梯|楼梯平台", visible):
+        return True
+    if re.search(r"用餐区|餐厅|教室|客厅|办公室|会议室|桌椅", visible):
+        return False
+    if re.search(r"吊顶|顶棚|天花板", visible) and not re.search(r"地面|地板|路径|尽头|过道两侧", visible):
+        return False
+    return True
+
+
 def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str | None = None,
                    detections: dict | None = None) -> tuple[IntentResult, dict[str, Any]]:
     explicit = explicit_intent(explicit_task)
@@ -194,16 +210,19 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
 
     started = time.perf_counter()
     try:
-        response = model.invoke(build_intent_messages(query, image, detections))
+        response = invoke_required(model, build_intent_messages(query, image, detections))
         parsed = parse_intent_output(response.content)
         grounding = extract_json_object(response.content) or {}
+        grounding["evidence_bbox"] = review_box(grounding.get("evidence_bbox"), grounding.get("bbox_format"))
         requires_grounding = os.getenv("YOLO_MODE", "legacy") == "unified"
         grounded = not requires_grounding or (
             grounding.get("identity_status") == "confirmed"
-            and normalized_box(grounding.get("evidence_bbox")) is not None
+            and grounding["evidence_bbox"] is not None
             and isinstance(grounding.get("distinguishing_evidence"), str)
             and bool(grounding["distinguishing_evidence"].strip())
             and bool(parsed and parsed.evidence.strip())
+            and (parsed.inspection_type != "evacuation_passage"
+                 or _passage_is_visible(parsed.evidence + "。" + grounding["distinguishing_evidence"]))
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
         if (
@@ -222,14 +241,17 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                     "不得仅因为候选标签而改判，也不得重复第一次判断作为证据。"
                     "单立柱、带盖侧接口、顶部手轮并不能单独排除水泵接合器；"
                     "盖帽遮住接口时不得臆测螺纹形式。不能凭空猜读标牌。"
+                    "喷头与探测器冲突时，重新核对溅水盘、支架和格栅，不能把红色保护罩当成玻璃球。"
                     "若冲突类型同为fire_detector，则是位置冲突：第一次圈定的可能是灯具，"
                     "须重新核对较小探测器候选的原图位置，不能仍把大圆灯圈作探测器。"
                     "若确实支持候选类型，请给出可见区分依据及原图区域；否则返回unknown等待人工确认。"
                     "仍使用前述JSON结构。"
                 )})
-                second = model.invoke(messages)
+                second = invoke_required(model, messages)
                 resolved = parse_intent_output(second.content)
                 second_grounding = extract_json_object(second.content) or {}
+                second_grounding["evidence_bbox"] = review_box(
+                    second_grounding.get("evidence_bbox"), second_grounding.get("bbox_format"))
                 combined_usage = dict(response.usage or {})
                 for key, value in (second.usage or {}).items():
                     if isinstance(value, int):
@@ -239,7 +261,7 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                     and resolved.confidence >= IMAGE_INTENT_MIN_CONFIDENCE
                     and resolved.evidence.strip()
                     and second_grounding.get("identity_status") == "confirmed"
-                    and normalized_box(second_grounding.get("evidence_bbox")) is not None
+                    and second_grounding["evidence_bbox"] is not None
                     and isinstance(second_grounding.get("distinguishing_evidence"), str)
                     and second_grounding["distinguishing_evidence"].strip()
                     and not conflicting_facility_evidence(resolved.inspection_type, second_grounding.get("evidence_bbox"), detections)
@@ -270,6 +292,8 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
             "error": "missing_identity_evidence" if not grounded else "low_confidence_or_unknown",
             "rawOutput": trim_output(strip_reasoning(response.content), 800),
         }
+    except ComponentError:
+        raise
     except Exception as exc:
         unknown = IntentResult(
             "unknown",

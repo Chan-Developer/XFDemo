@@ -8,6 +8,7 @@ import {
   fetchInspectionHistory
 } from '@/api'
 import ReportViewer from '@/components/report/ReportViewer.vue'
+import { verdictLabels } from '@/components/report/verdict'
 import ReportRevisionDialog from '@/components/report/ReportRevisionDialog.vue'
 import RevisionTimeline from '@/components/report/RevisionTimeline.vue'
 
@@ -240,12 +241,6 @@ const saveReportRevision = async (revisionPayload) => {
     const index = payload.value.records.findIndex((record) => record.id === recordId)
     if (index >= 0) {
       const current = payload.value.records[index]
-      const verdictLabels = {
-        qualified: ui.compliant,
-        unqualified: ui.nonCompliant,
-        unknown: ui.unknown,
-        not_assessed: '未开展合规判定'
-      }
       payload.value.records[index] = {
         ...current,
         ...saved,
@@ -330,8 +325,7 @@ onMounted(loadHistory)
             <span>{{ ui.verdict }}</span>
             <select v-model="filters.verdict">
               <option value="">{{ ui.all }}</option>
-              <option :value="ui.nonCompliant">{{ ui.nonCompliant }}</option>
-              <option :value="ui.compliant">{{ ui.compliant }}</option>
+              <option v-for="label in verdictLabels" :key="label" :value="label">{{ label }}</option>
             </select>
           </label>
           <label class="history-toolbar__search">
@@ -372,7 +366,11 @@ onMounted(loadHistory)
               <div class="history-card__topline">
                 <strong>{{ record.id }}</strong>
                 <div class="history-card__actions">
-                  <span :class="['history-badge', record.verdict === ui.compliant ? 'history-badge--ok' : 'history-badge--bad']">
+                  <span class="history-badge" :class="{
+                    'history-badge--ok': record.verdict === ui.compliant,
+                    'history-badge--bad': record.verdict === ui.nonCompliant,
+                    'history-badge--suspected': record.verdict === verdictLabels.suspected
+                  }">
                     {{ record.verdict || ui.unknown }}
                   </span>
                   <button class="history-edit" type="button" title="修订检测报告" @click="openRevisionDialog(record)">
@@ -478,6 +476,7 @@ onMounted(loadHistory)
                 </summary>
                 <div class="history-report__content">
                   <ReportViewer
+                    :image="record.imageUrl"
                     :document="record.effectiveReportDocument"
                     :text="record.effectiveResponse || record.response"
                     :revised="hasReportCorrection(record)"
@@ -485,6 +484,7 @@ onMounted(loadHistory)
                   <details v-if="hasReportCorrection(record)" class="history-report__original">
                     <summary>查看模型原始报告</summary>
                     <ReportViewer
+                      :image="record.imageUrl"
                       :document="record.modelReportDocument"
                       :text="record.modelResponse || record.response"
                     />
@@ -731,6 +731,7 @@ onMounted(loadHistory)
 }
 
 .history-badge {
+  background: #596d70;
   flex: 0 0 auto;
   padding: 2px var(--spacing-sm);
   border-radius: var(--radius-full);
@@ -745,6 +746,10 @@ onMounted(loadHistory)
 
 .history-badge--bad {
   background: var(--color-primary);
+}
+
+.history-badge--suspected {
+  background: #97500c;
 }
 
 .history-edit,
