@@ -20,6 +20,7 @@ from backend.modules.inspection.output_formatter import format_public_report
 MISSING = "室内消火栓无消防水枪"
 PRESSURE = "灭火器压力指示异常"
 RUST = "室内消火栓箱锈蚀"
+BODY, ACCESS, DAMAGE, MARK = BRANCH_LABELS["outdoor_hydrant"]
 
 
 def observation(**kwargs):
@@ -34,6 +35,63 @@ def check(label=RUST, **kwargs):
 def review(obs=None, checks=None, **kwargs):
     return {"observations": [observation()] if obs is None else obs,
             "checks": [check()] if checks is None else checks, "scope_complete": True, **kwargs}
+
+
+def test_outdoor_access_negation_does_not_cancel_visible_hydrant():
+    box = [.363, .396, .383, .454]
+    data = review([
+        observation(text="室外消火栓本体位于绿化带内，红色立式栓体可见，顶部有盖，两侧有出水口。", bbox=box),
+        observation(id="e2", text="栓体周围有绿色草丛，但未见明显障碍物阻挡接近路径。", bbox=[.35, .42, .395, .46]),
+        observation(id="e3", text="栓体上未见明显标识牌。", bbox=box),
+        observation(id="e4", text="栓体表面有斑驳痕迹，疑似锈蚀或污渍。", bbox=box),
+    ], [check(BODY, state="refuted"), check(ACCESS, state="refuted", evidence_ids=["e2"])],
+        capture_context="onsite")
+    result = validate_evidence(data, [BODY, ACCESS, DAMAGE, MARK], {"subjectBox": box})
+    assert not result["conflicts"] and not result["labels"]
+    assert result["uncertain"] == [DAMAGE, MARK]
+    _, report = render_evidence(result, "室外消火栓")
+    assert "部分可核验" in report and "室外消火栓" in report and "出水口" in report
+    assert "近拍" in report and "表面" in report and "标识" in report
+    assert "全景" not in report and "未覆盖" not in report
+
+
+@pytest.mark.parametrize("text", ["栓体右侧出水口可见。", "室外消火栓标志牌清晰可见。",
+                                  "栓体周围未见障碍物。", "栓体不可见。"])
+def test_outdoor_accessories_do_not_confirm_body(text):
+    result = validate_evidence(review([observation(text=text)], [check(BODY, state="refuted")]), [BODY], {})
+    assert result["uncertain"] == [BODY]
+    assert "部分可核验" not in render_evidence(result, "室外消火栓")[1]
+
+
+def test_outdoor_body_does_not_invent_outlets_or_dismiss_obstruction():
+    body = observation(text="红色立式栓体可见，未见两侧有出水口。")
+    row = check(BODY, state="refuted")
+    result = validate_evidence(review([body], [row]), [BODY, MARK], {})
+    report = render_evidence(result, "室外消火栓")[1]
+    assert "栓体可见" in report and "出水口" not in report
+    blocked = observation(id="e2", text="栓体前方停放车辆，阻挡接近路径。")
+    data = review([body, blocked], [row, check(ACCESS, evidence_ids=["e2"])], capture_context="onsite")
+    result = validate_evidence(data, [BODY, ACCESS], {})
+    assert result["labels"] == [ACCESS]
+    assert "疑似隐患" in render_evidence(result, "室外消火栓")[1]
+
+
+def test_outdoor_missing_sign_is_not_a_missing_hydrant():
+    fact = observation(text="未见栓体标识。", kind="absence", coverage_complete=True)
+    result = validate_evidence(review([fact], [check(BODY, coverage_complete=True)]), [BODY], {})
+    assert result["uncertain"] == [BODY] and not result["labels"]
+
+
+def test_outdoor_real_absence_and_same_location_conflict():
+    missing = observation(kind="absence", coverage_complete=True, text="原安装位置完整可见，室外消火栓栓体缺失。")
+    present = observation(id="e2", text="红色立式栓体可见。")
+    row = check(BODY, coverage_complete=True)
+    assert validate_evidence(review([missing], [row]), [BODY], {})["labels"] == [BODY]
+    for claim in (row, check(BODY, state="refuted", evidence_ids=["e2"])):
+        result = validate_evidence(review([missing, present], [claim]), [BODY], {})
+        assert result["conflicts"] == [BODY] and not result["labels"]
+    data = review([present], [check(BODY, state="refuted", evidence_ids=["e2"])])
+    assert validate_evidence(data, [BODY], {"subjectBox": [.7, .7, .9, .9]})["uncertain"] == [BODY]
 
 
 @pytest.mark.parametrize("box", [[0, 0, 2, 1], [0.5, 0, 0.1, 1], [0, 0, float("nan"), 1],

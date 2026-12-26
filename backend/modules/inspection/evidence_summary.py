@@ -1,6 +1,7 @@
 """报告面向现场人员；原始观察、逐项判定和补核详情只进入审计记录。"""
 import re
 
+from backend.modules.inspection.labels import OUTDOOR_BODY, OUTDOOR_DAMAGE, OUTDOOR_MARK
 from backend.modules.inspection.screening import checked_scope, screening_result
 from backend.modules.inspection.visual_claims import CYLINDER, PRESSURE, SPRINKLER
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE, SEAL, MODE, FAULT
@@ -13,7 +14,7 @@ CAPTURE_HINTS = (
     ("压力指示", "压力表指针所指色区", "正对表盘拍清指针尖端和色带"),
     ("阀门关闭|控制阀关闭", "阀门开关状态", "近拍阀位指示，并保留对应管路"),
     ("栓口方向", "栓口朝向", "从侧前方拍清栓口和箱体背板"),
-    ("现场标志|室外消火栓标识", "现场标志内容", "将设备与正面的标志牌一起拍清"),
+    ("现场标志", "现场标志内容", "将设备与正面的标志牌一起拍清"),
     ("面板|手动状态", "设备当前状态", "正面近拍显示屏或模式开关"),
     ("喷管或压把", "喷管和压把是否完好", "拍清压把及整根喷管"),
     ("手轮|消防接口", "栓头组件是否完整", "近拍栓头上方及出水端"),
@@ -34,6 +35,16 @@ def _missing_detail(review, scope):
     if review.get("error") or review.get("followUp", {}).get("error"):
         return "本次未取得完整核验结果。", "请重新检测。"
     conflicts = review.get("conflicts", []) + review.get("followUp", {}).get("conflicts", [])
+    # 使用补核后仍未确认的项目，不能把看不清局部细节说成缺少全景。
+    gaps = review["uncertain"]
+    if OUTDOOR_BODY in gaps:
+        return "无法确认室外消火栓本体。", "请近拍栓体全貌，保留顶部和两侧出水口。"
+    if OUTDOOR_DAMAGE in gaps:
+        if OUTDOOR_MARK in gaps:
+            return "栓体表面状况和现场标识无法确认。", "请近拍栓体表面及现场标识。"
+        return "无法确认栓体有无明显破损或锈蚀。", "请近拍栓体表面及连接处。"
+    if OUTDOOR_MARK in gaps:
+        return "无法辨认现场标识。", "请近拍栓体旁的标识区域。"
     if CYLINDER in conflicts:
         return "瓶体表面状况不清，无法确认有无破损。", "请近拍瓶体表面及可疑部位。"
     if "室内消火栓箱锈蚀" in conflicts:

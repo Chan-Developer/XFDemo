@@ -2,6 +2,7 @@
 import re
 
 from backend.modules.inspection.facility_checks import PIN, STATE_CUES, WIRING
+from backend.modules.inspection.labels import OUTDOOR_ACCESS, OUTDOOR_BODY, OUTDOOR_DAMAGE
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, matches_supply
 
 INSTRUCTION = "室内消火栓箱操作说明缺失或不清晰"
@@ -30,10 +31,10 @@ DIRECTIONS = {
     "消防软管卷盘供水管道折弯严重": ("压扁|锐角折痕|死折|明显折痕|严重折弯|严重弯折|折瘪", "自然弯曲|平滑|圆弧|弧度自然|无折痕"),
     "室内消火栓栓口方向错误": ("朝左|朝右|向左|向右|平行于墙|平行于箱体背板",
                               "垂直于墙|垂直墙|朝正前方|垂直向外|垂直于箱体背板|朝向箱体正前方"),
-    "室外消火栓明显破损或锈蚀": DAMAGE,
+    OUTDOOR_DAMAGE: DAMAGE,
     "灭火器瓶体明显破损或锈蚀": DAMAGE,
     "灭火器喷管或压把缺失损坏": ("缺失|断裂|破损|折断|脱落", "完整|完好|在位|无破损|无断裂"),
-    "室外消火栓被遮挡或圈占": BLOCKED,
+    OUTDOOR_ACCESS: BLOCKED,
     "灭火器被遮挡或取用受限": BLOCKED,
     ACCESS: BLOCKED,
     SIGN: ("缺失|脱落|模糊|未标注|未见", "清晰|可辨|可读|印有|标有|可见"),
@@ -94,11 +95,36 @@ def opposes_claim(label, state, previous, current):
     return False
 
 
+def _outdoor_body(positive, observation):
+    # “栓体周围未见障碍物”和“未见栓体标识”都不表示栓体缺失。
+    text = observation["text"]
+    body = r"(?:室外消火栓(?:本体|栓体)?|消火栓本体|栓体)"
+    absent = re.search(rf"{body}(?:已|明显)?(?:缺失|缺少|不在位|被拆除)"
+                       rf"|(?:未见|没有|未安装|未设置)(?:任何)?{body}(?=[，,。；;]|$)", text)
+    if positive:
+        return bool(observation["kind"] == "absence" and observation["coverage_complete"] and absent)
+    if absent or observation["kind"] != "visual":
+        return False
+    return any(
+        not re.search(r"未见|未发现|没有|看不到|不可见|并非|未能|不在位|示意图|图案", part)
+        and re.search(rf"{body}(?:清晰|完整|明确)?(?:可见|在位|立于|矗立|位于)"
+                      rf"|(?<![不未])可见(?:一[个具座只])?(?:红色)?(?:立柱式|立式)?{body}$", part)
+        for part in re.split(r"[，,。；;]", text)
+    )
+
+
 def matches_claim(label, state, observation):
     text = observation["text"]
     positive = state == "supported"
     if DOUBT.search(text):
         return False
+    if label == OUTDOOR_BODY:
+        return _outdoor_body(positive, observation)
+    if label == OUTDOOR_ACCESS:
+        # “未见明显障碍物阻挡接近路径”中的“阻挡”也在否定范围内。
+        text = re.sub(r"(?:未见|没有|无)(?:明显|可见)?障碍物(?:阻挡|阻碍|堵塞)", "无障碍", text)
+        if not positive and not re.search(r"路径|通道|取用|操作|接近|周围|周边|前方|四周", text):
+            return False
     if label in SUPPLY_RULES:
         return matches_supply(label, positive, observation)
     if label == PIN:
@@ -127,7 +153,7 @@ def matches_claim(label, state, observation):
                          r"|(?:阻挡|挡住|遮挡|堵塞|占用)(?:了|住)?(?:接合器)?(?:操作|接口|手轮|取用)"
                          r"|无法(?:接近|连接|转动|操作)", text):
             return False
-    if positive and label == "室外消火栓明显破损或锈蚀" and re.search("锈|腐蚀", text):
+    if positive and label == OUTDOOR_DAMAGE and re.search("锈|腐蚀", text):
         if not re.search("锈蚀穿孔|成片|大面积|深度腐蚀|起层|起皮脱落|明显凹坑|断裂|破洞|裂口", text):
             return False
     if label == "疏散通道被占用堵塞" and not positive:

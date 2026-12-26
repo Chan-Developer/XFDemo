@@ -1,6 +1,6 @@
 # 消防智检：检测链路与版本基线
 
-**状态：开发分支，未替换公网服务。** 优化前源码和原架构见 [V10 快照](https://github.com/Chan-Developer/XFDemo/tree/snapshot/inspection-v10-m3-20261226)（`7386da8`）。优化分支从该提交向前演进，未改训练权重、检测阈值或公开页面。
+**当前代码：V11.2。** 公网版本以 `/api/health` 的 `release` 为准，历史记录保留检测当时的 `trace.version`。优化前源码和原架构见 [V10 快照](https://github.com/Chan-Developer/XFDemo/tree/snapshot/inspection-v10-m3-20261226)（`7386da8`）。优化分支从该提交向前演进，未改训练权重、检测阈值或公开页面。
 
 | 提交 | 改动 | 如何确认 |
 | --- | --- | --- |
@@ -8,6 +8,9 @@
 | `923c898` V11.1 | 每进程只允许一个额外并行任务，跳过不可采信的重复请求，记录分段耗时，细化在位和挂牌核对 | `trace.version=image-evidence-v11.1`，查看阶段中的 `evidenceReview.timingMs`、`parallelStates`、`followUp.skipped` |
 | `230d6d1` | 按原图摘要配对计算总耗时、中位数、P95 和逐图退化 | 评分脚本加 `--paired`，不改变原指标定义 |
 | `e008cf7` | 未生成草稿不再统计为“初检被修正” | `summary.first.skipped=true` |
+| V11.2 | 室外消火栓分开核对本体、接近路径、表面和标识。核验本体时限定位置与否定对象，部分核实后只提示缺少的细节 | `trace.version=image-evidence-v11.2`，核对 `evidenceReview.checks`、`conflicts` 和 `screening.result` |
+
+远景回归：同一张现场原图在 V11.1 将“未见明显障碍物”误作“未见栓体”，错误要求补拍全景。V11.2 保留栓体和出水口可见的事实，未能确认表面状况和标识时，返回“部分可核验”并提示近拍。检测框不直接证明设备合格。此例是开发回归，不计入独立测试。
 
 ### 速度和识别结果
 

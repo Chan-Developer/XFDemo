@@ -58,7 +58,7 @@ UNKNOWN_REPORT = """一、检测结论：无法判断
 请重新拍摄消防设施主体及其关键部位，确保设备轮廓、标识和组件清晰可见。"""
 
 
-TRACE_VERSION = "image-evidence-v11.1"
+TRACE_VERSION = "image-evidence-v11.2"
 
 
 def expected_scope_for_branch(branch_key: str, task: str) -> str:

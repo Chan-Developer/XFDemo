@@ -26,12 +26,11 @@ SUGGESTION_LABELS = [
 ]
 
 
-OUTDOOR_HYDRANT_LABELS = [
-    "室外消火栓本体缺失或无法确认",
-    "室外消火栓被遮挡或圈占",
-    "室外消火栓明显破损或锈蚀",
-    "室外消火栓标识缺失或不可辨",
-]
+OUTDOOR_BODY = "室外消火栓本体缺失或无法确认"
+OUTDOOR_ACCESS = "室外消火栓被遮挡或圈占"
+OUTDOOR_DAMAGE = "室外消火栓明显破损或锈蚀"
+OUTDOOR_MARK = "室外消火栓标识缺失或不可辨"
+OUTDOOR_HYDRANT_LABELS = [OUTDOOR_BODY, OUTDOOR_ACCESS, OUTDOOR_DAMAGE, OUTDOOR_MARK]
 
 FIRE_EXTINGUISHER_LABELS = [
     PIN,

@@ -1,6 +1,7 @@
 """将已通过核验的隐患和保养建议分开。建议不改变判定，不凭设施名生成法规。"""
 import re
 from backend.modules.inspection.facility_checks import PIN, WIRING
+from backend.modules.inspection.labels import OUTDOOR_ACCESS, OUTDOOR_BODY
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE, MODE
 
 from backend.modules.inspection.image_evidence import normalized_box, same_subject
@@ -113,6 +114,17 @@ def checked_scope(review):
     if review.get("error") or review.get("followUp", {}).get("error"):
         return ""
     checked = {c["label"] for c in review["checks"] if c["state"] == "refuted" and c["evidence_ids"]}
+    if OUTDOOR_BODY in checked:
+        refs = {key for c in review["checks"] if c["label"] == OUTDOOR_BODY for key in c["evidence_ids"]}
+        # 只概括本体证据里明确可见的出水口，不从组件定位或否定描述中补写。
+        outlet = any(
+            re.search(r"两侧(?:均)?有出水口|出水口(?:清晰)?可见", part)
+            and not re.search(r"未|没有|看不|不清|并非|并不|无法|不可", part)
+            for o in review["observations"] if o["id"] in refs
+            for part in re.split(r"[，,。；;]", o["text"])
+        )
+        body = "室外消火栓栓体和出水口可见" if outlet else "室外消火栓栓体可见"
+        return body + ("，接近路径未见明显阻挡。" if OUTDOOR_ACCESS in checked else "。")
     parts = [name for label, name in PARTS.items() if label in checked]
     if parts:
         return "、".join(parts) + "在位。"

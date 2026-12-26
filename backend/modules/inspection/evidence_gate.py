@@ -18,6 +18,7 @@ from backend.modules.inspection.detail_reads import probe_alarm, probe_pressure
 from backend.modules.inspection.evidence_summary import render_evidence
 from backend.modules.inspection.facility_checks import EXTENDED_TERMS, EXTENDED_TYPES, PIN, REVIEW_FOCUS, WIRING
 from backend.modules.inspection.focused_review import review_gaps
+from backend.modules.inspection.labels import OUTDOOR_ACCESS, OUTDOOR_BODY, OUTDOOR_DAMAGE, OUTDOOR_MARK
 from backend.modules.inspection.visual_claims import (
     COVER, CYLINDER, DETAIL_SCOPES, DIAL_PROMPT, INSTRUCTION, MOUNT, PANEL, PRESSURE, SPRINKLER,
     cylinder_defects, matches_claim, opposes_claim, verifies_dial,
@@ -52,10 +53,10 @@ TARGET_TERMS = {
     "室内消火栓箱门标识模糊": (("箱门", "门面"), ("标识", "字样", "文字")),
     "室内消火栓箱体或箱门被物品遮挡": (("箱",), ("遮挡", "挡住", "阻挡")),
     INSTRUCTION: (("操作说明", "使用说明", "说明图", "操作步骤", "使用方法"),),
-    "室外消火栓本体缺失或无法确认": (("栓体", "消火栓"),),
-    "室外消火栓被遮挡或圈占": (("消火栓", "栓体"), ("遮挡", "圈占", "通道", "阻挡")),
-    "室外消火栓明显破损或锈蚀": (("栓体", "消火栓"),),
-    "室外消火栓标识缺失或不可辨": (("标识", "铭牌", "字样"),),
+    OUTDOOR_BODY: (("栓体", "消火栓"),),
+    OUTDOOR_ACCESS: (("消火栓", "栓体"), ("遮挡", "圈占", "通道", "阻挡", "路径", "障碍物")),
+    OUTDOOR_DAMAGE: (("栓体", "消火栓"),),
+    OUTDOOR_MARK: (("标识", "铭牌", "字样"),),
     "灭火器缺失或数量不足": (("灭火器",),),
     "灭火器压力指示异常": (("表盘", "指针", "压力"),),
     "灭火器压力指示器不可辨": (("表盘", "指针", "压力"),),
@@ -86,6 +87,7 @@ def _text(value: Any) -> str:
 
 
 PRESENCE_TARGETS = {
+    OUTDOOR_BODY: "室外消火栓/消火栓栓体",
     PIN: "灭火器/保险装置",
     "室内消火栓无消防水带": "室内消火栓/消防水带",
     "室内消火栓无消防水枪": "室内消火栓/消防水枪",
@@ -252,7 +254,7 @@ def validate_evidence(data: Any, allowed: list[str], detections: dict, *, prior=
             if fact:
                 relevant, valid = [fact], True
                 relinked.append(label)
-        if anchor and label in {COVER, MOUNT, SPRINKLER, PRESSURE, PANEL, PIN, WIRING}:
+        if anchor and label in {COVER, MOUNT, SPRINKLER, PRESSURE, PANEL, PIN, WIRING, OUTDOOR_BODY}:
             relevant = [o for o in relevant if same_subject(o["bbox"], anchor)]
         if label == WIRING:
             valid = valid and bool(anchor)
@@ -333,7 +335,7 @@ def _conclude(review, coverage):
     review["detailOnly"] = local and review["verdict"] == "合规"
 
 
-DOUBLE_CHECK = {CYLINDER, RUST, "室外消火栓明显破损或锈蚀"}
+DOUBLE_CHECK = {CYLINDER, RUST, OUTDOOR_DAMAGE}
 
 
 def _resolve_gaps(model, image, branch, scope, review, detections, usage, coverage):
