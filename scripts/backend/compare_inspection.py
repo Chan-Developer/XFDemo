@@ -1,8 +1,10 @@
 """按同一份清单复算两个检测版本。评分只读结构化结果，标注不进入推理。"""
 import argparse
 import json
+import math
 from collections import Counter
 from pathlib import Path
+from statistics import median
 
 
 def read(path):
@@ -48,7 +50,7 @@ def evaluate(case, result):
                 verdict=final["verdict"], seconds=result.get("seconds"))
 
 
-def score(cases, directory):
+def score(cases, directory, *, require_timings=False):
     ids = [r["id"] for r in cases]
     if not ids or len(set(ids)) != len(ids) or len({r["sha256"] for r in cases}) != len(ids):
         raise ValueError("空清单或重复样本")
@@ -56,6 +58,11 @@ def score(cases, directory):
     versions = set()
     for case in cases:
         result = read(directory / (case["id"] + ".json"))
+        if require_timings:
+            seconds = result.get("seconds")
+            if (not result.get("sha256") or type(seconds) not in (float, int)
+                    or not math.isfinite(seconds) or seconds <= 0):
+                raise ValueError("配对比较需要原图摘要和有效耗时：" + case["id"])
         versions.add(result["trace"]["version"])
         rows.append(evaluate(case, result))
     if len(versions) != 1:
@@ -70,10 +77,43 @@ def score(cases, directory):
     return {"version": versions.pop(), "metrics": dict(counts), "rows": rows}
 
 
+def paired_comparison(cases, baseline, candidate):
+    """逐图比较，拒绝删掉失败、超时或识别不出的样本后再计算提速。"""
+    old, new = [score(cases, folder, require_timings=True) for folder in (baseline, candidate)]
+    for report in (old, new):
+        elapsed = sorted(row["seconds"] for row in report["rows"])
+        report["seconds"] = {
+            "median": round(median(elapsed), 2),
+            "total": round(sum(elapsed), 2),
+            "p95": elapsed[math.ceil(.95 * len(elapsed)) - 1],
+        }
+    slower, regressions = [], []
+    for before, after in zip(old["rows"], new["rows"]):
+        assert before["id"] == after["id"]
+        if after["seconds"] > before["seconds"]:
+            slower.append(after["id"])
+        lost = sorted(set(before["hit"]) - set(after["hit"]))
+        added = sorted(set(after["extra"]) - set(before["extra"]))
+        lost_route = before["routed"] and not after["routed"]
+        lost_state = bool(before["status"] and not after["status"])
+        abstained = not before["undecided"] and after["undecided"]
+        if lost or added or lost_route or lost_state or abstained:
+            regressions.append(dict(id=after["id"], lost=lost, added=added, lost_route=lost_route,
+                                    lost_state=lost_state, new_undecided=abstained))
+    ratio = sum(x["seconds"] for x in new["rows"]) / sum(x["seconds"] for x in old["rows"])
+    return dict(baseline=old, candidate=new, time_saved_pct=round(100 * (1 - ratio), 2),
+                slower=slower, needs_review=regressions)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", type=Path)
     parser.add_argument("results", type=Path, nargs="+")
+    parser.add_argument("--paired", action="store_true", help="严格比较两个结果目录的同图耗时与退化项")
     args = parser.parse_args()
     manifest = read(args.cases)
-    print(json.dumps([score(manifest, d) for d in args.results], ensure_ascii=False, indent=2))
+    if args.paired and len(args.results) != 2:
+        parser.error("--paired 需要基线、候选两个结果目录")
+    output = (paired_comparison(manifest, *args.results) if args.paired
+              else [score(manifest, d) for d in args.results])
+    print(json.dumps(output, ensure_ascii=False, indent=2))
