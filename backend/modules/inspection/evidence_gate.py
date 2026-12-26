@@ -22,6 +22,7 @@ from backend.modules.inspection.image_evidence import (
 )
 from backend.modules.inspection.parser import extract_json_object, labels_from_report
 from backend.modules.inspection.screening import maintenance_notes
+from backend.modules.inspection.supply_states import STATE_PARTS, review_states
 from backend.modules.inspection.water_supply import (
     INVENTORY, RULES as SUPPLY_RULES, grounded_supply, supply_regions,
 )
@@ -412,7 +413,9 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
             review.update(checkPlan={"branch": branch, "scope": scope, "items": []}, supplyRegions=[])
             structured, public = render_evidence(review, scope)
             return structured, public, review, inventory_usage
-    items = [] if observation_only else build_check_plan(branch, scope, detections)
+    plan = [] if observation_only else build_check_plan(branch, scope, detections)
+    # 状态由独立读数判定，不允许通用外观检查借用挂牌或按钮文字。
+    items = [item for item in plan if item["label"] not in STATE_PARTS]
     allowed = [item["label"] for item in items]
     prompt = (
         f"你是独立图像证据核验员，本次主体为{scope}。只核验上传的原图；候选名称可能错。"
@@ -483,12 +486,16 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
                 usage[key] = usage.get(key, 0) + value
     if (review["uncertain"] or CYLINDER in review["labels"]) and not error and isinstance(data, dict):
         _resolve_gaps(model, image, branch, scope, review, detections, usage, data.get("scope_complete"))
+    if len(plan) != len(items):
+        review["checkPlan"]["items"] = plan
+        review_states(model, image, review, usage, detections)
+        _conclude(review, review["scopeComplete"])
     if detail_model is not None and branch == "fire_extinguisher":
         _verify_dials(detail_model, image, review, detections, usage)
     if "followUp" in review:
         follow_up = review["followUp"]
         follow_up["resolved"] = [k for k in follow_up["resolved"] if k not in review["uncertain"]]
-        follow_up["remaining"] = list(review["uncertain"])
+        follow_up["remaining"] = [k for k in review["uncertain"] if k in follow_up["requested"]]
     review["error"] = error
     review["formatRetries"] = retry_count
     if excerpt:

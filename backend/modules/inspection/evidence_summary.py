@@ -3,7 +3,7 @@ import re
 
 from backend.modules.inspection.screening import checked_scope, screening_result
 from backend.modules.inspection.visual_claims import CYLINDER, PRESSURE, SPRINKLER
-from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE, SEAL
+from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE, SEAL, MODE, FAULT
 
 
 # 同一张图有多个证据缺口时，优先给出一条最有帮助的补拍指引，不把疑点写成隐患。
@@ -40,9 +40,17 @@ def _missing_detail(review, scope):
     if "supplyRegions" in review:
         if not review["supplyRegions"]:
             return "未能定位具体供水部件。", "请拍清水泵与相连管路或待检查设备的正面。"
+        if MODE in missing:
+            other = "其余泵柜" if MODE in review.get("partialStateIds", {}) else ""
+            return f"{other}无法看清手动或自动挡位。", "请近拍选择开关及其刻度，或拍清手动、自动指示灯及文字。"
         if VALVE in missing or SEAL in missing:
             gaps = [key for label, key in [(VALVE, "实际阀位"), (SEAL, "固定措施")] if label in missing]
-            return "照片无法确认控制阀的" + "及".join(gaps) + "。", "请" + SUPPLY_RULES[VALVE].capture + "。"
+            shot = "拍清阀门固定处的铅封或锁链" if VALVE not in missing else SUPPLY_RULES[VALVE].capture
+            if VALVE in review.get("partialStateIds", {}):
+                return "其余控制阀的阀位看不清。", "请" + shot + "。"
+            return "照片无法确认控制阀的" + "及".join(gaps) + "。", "请" + shot + "。"
+        if FAULT in missing:
+            return "故障提示区域看不清。", "请正面拍清故障指示区域。"
         if missing:
             rule = SUPPLY_RULES[missing[0]]
             parts = {r["part"] for r in review["supplyRegions"]}
@@ -89,7 +97,9 @@ def render_evidence(review: dict, scope: str, observation_only: bool = False) ->
         action = "\n".join(actions)
     elif verdict == "合规":
         conclusion = "未发现明显隐患"
-        body = f"{screening['facility']}：图中可见范围内未识别出消防安全隐患。"
+        states = [facts[k] for c in review["checks"] if c["label"] in (VALVE, MODE)
+                  and c["state"] == "refuted" for k in c["evidence_ids"] if facts.get(k)]
+        body = f"{screening['facility']}：" + ("；".join(states) + "。" if states else "图中可见范围内未识别出消防安全隐患。")
         action = "" if notes else "本次未发现需整改的问题。"
     else:
         conclusion = "无法判断"
@@ -99,16 +109,18 @@ def render_evidence(review: dict, scope: str, observation_only: bool = False) ->
             visible = {r["part"] for r in review["supplyRegions"]}
             parts = [p for p in ("水泵", "管道", "控制阀", "压力表", "控制柜") if p in visible]
             subject = "图中可见" + "、".join(parts) + "。" if parts else ""
-            # 每项只选一条有位置的事实，避免把多只阀门的相同状态重复列出。
+            # 状态优先；一只阀读数清楚时不代表相邻的阀也读清。
             details = []
-            for check in review["checks"]:
-                if check["state"] != "refuted":
-                    continue
-                fact = next((facts[k] for k in check["evidence_ids"] if facts.get(k)), "")
+            for check in sorted(review["checks"], key=lambda c: c["label"] not in (VALVE, MODE)):
+                refs = (check["evidence_ids"] if check["state"] == "refuted"
+                        else review.get("partialStateIds", {}).get(check["label"], []))
+                fact = next((facts[k] for k in refs if facts.get(k)), "")
                 if fact and fact not in details:
                     details.append(fact)
             if details:
-                verified = subject + "；".join(details[:2]) + "。"
+                verified = "；".join(details[:2]) + "。"
+                if not review.get("stateReadings") or not any(r["result"] for r in review["stateReadings"]):
+                    verified = subject + verified
             else:
                 body = subject + body
         if verified:

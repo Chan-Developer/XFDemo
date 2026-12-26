@@ -96,6 +96,12 @@ def conflicting_facility_evidence(branch: str, subject_box, result: dict | None)
     if branch == "fire_detector" and any("/洒水喷头/" in name for name in names):
         return "sprinkler"
     connector = {"消防水泵接合器/本体", "消防水泵接合器/消防接口"}
+    pipe_valve = {"消防供水设施/管网蝶阀", "消防供水设施/消防给水管道"}
+    # 两根带阀立管不是两个接合器接口。只触发重看，不直接用检测框改判。
+    if branch == "water_pump_connector" and pipe_valve <= names and not names.intersection(connector):
+        return "water_supply"
+    if branch == "water_supply" and connector <= names and not names.intersection(pipe_valve):
+        return "water_pump_connector"
     outdoor = {"室外消火栓/消火栓栓体", "室外消火栓/消防接口"}
     supply = {"消防供配电/消防设备控制柜", "消防供水设施/水泵控制柜/手动自动状态转换开关"}
     alarm = {"火灾自动报警系统/火灾报警控制器", "火灾自动报警系统/火灾报警控制器/报警控制器显示器"}

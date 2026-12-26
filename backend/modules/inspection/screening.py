@@ -1,6 +1,6 @@
 """将已通过核验的隐患和保养建议分开。建议不改变判定，不凭设施名生成法规。"""
 import re
-from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES
+from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE, MODE
 
 from backend.modules.inspection.image_evidence import normalized_box, same_subject
 from backend.modules.inspection.visual_claims import (
@@ -16,6 +16,8 @@ STATE = "设备可见状态异常"
 
 # 标签供检索和统计使用；报告只描述本项，避免将同类其他配件一并判为缺失。
 DESCRIPTIONS = {
+    VALVE: "供水控制阀疑似关闭或与挂牌要求不符。",
+    MODE: "泵柜显示手动模式，需核实是否为检修或试验工况。",
     "室内消火栓无消防水枪": "消火栓箱内疑似缺少消防水枪。",
     "室内消火栓无消防水带": "消火栓箱内疑似缺少消防水带。",
     "室内消火栓手轮缺失": "消火栓栓头疑似缺少手轮。",
@@ -128,6 +130,8 @@ def screening_result(review, scope, facts):
         evidence = list(dict.fromkeys(facts[k] for k in check["evidence_ids"] if facts.get(k)))
         detail = "；".join(evidence[:2])
         description = DESCRIPTIONS.get(label, label + "。")
+        if label == VALVE and detail:
+            description = "阀位与挂牌不符。" if "挂牌为" in detail else "供水控制阀疑似关闭，请核对规定阀位。"
         findings.append(dict(label=label, category=category, description=description,
                              detail=detail + "。" if detail else "", action=action,
                              evidenceIds=check["evidence_ids"]))

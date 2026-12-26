@@ -116,9 +116,9 @@ def test_pipeline_uses_visible_parts_and_suppresses_irrelevant_capture_advice():
                   "checks": [dict(label=DAMAGE, state="refuted", evidence_ids=["o"])],
                   "capture_context": "onsite", "scope_complete": False}
     model.invoke.side_effect = [SimpleNamespace(content=json.dumps(d), usage={"total_tokens": 10})
-                                for d in (inventory, inspection, {"items": []})]
+                                for d in (inventory, inspection, {"items": []}, {"items": []})]
     _, public, audit, usage = review_image_evidence(model, "image", "water_supply", "消防供水设施", "", {})
     assert "部分可核验" in public and "水泵" in public and "阀" in public
     assert all(s not in public for s in ("控制柜", "显示屏", "模式开关", "符合", "合格"))
     assert MODE not in audit["followUp"]["requested"]
-    assert usage["total_tokens"] == 30
+    assert usage["total_tokens"] == 40

@@ -8,7 +8,7 @@ from backend.modules.inspection.image_evidence import review_box, same_subject
 DAMAGE = "供水设施可见部件明显破损"
 MODE = "消防泵控制柜处于手动状态"
 FAULT = "消防泵控制柜显示故障"
-VALVE = "控制阀实际阀位与常开常闭标识不符"
+VALVE = "消防供水控制阀开闭状态异常"
 SEAL = "供水控制阀铅封或锁链异常"
 MARK = "控制阀状态标牌缺损"
 DIAL = "供水压力表表盘损坏"
@@ -45,7 +45,7 @@ PIPE_SHOT = "拍清泵体、管道和连接处"
 GAUGE_SHOT = "正对表盘拍清刻度、指针及下方取压连接"
 CABINET_SHOT = "拍清泵柜面板上的开关指向和状态文字"
 RULES = {
-    VALVE: Rule(("控制阀",), ("阀",), "同一阀的常开/常闭牌和实际阀位指示是否相反？逐阀写明两者，不能靠把手朝向、挂牌或箭头猜阀位。",
+    VALVE: Rule(("控制阀",), ("阀",), "逐阀读取供水管网阀位，再核对同一阀的状态牌。没有标牌时不推断设计阀位。",
                 "", "", CONTROL, "由维保人员核对该阀设计状态、实际阀位及挂牌。", VALVE_SHOT),
     SEAL: Rule(("控制阀",), ("铅封", "锁链", "封签", "锁具"), "查控制阀固定处铅封或锁链。仅完整看清固定处且两者均无，才能报未固定。普通扎带和挂牌不算铅封。",
                "断裂|破损|脱落|断开|损坏", "完好|完整|锁定|固定牢固", CONTROL, "由维保人员核对阀位后恢复固定措施。", VALVE_SHOT),
@@ -67,7 +67,7 @@ RULES = {
                  "断裂|折断|脱落|空孔|螺孔为空", "完好|完整|在位", "管道连接异常", "由维保人员检查法兰连接及密封，修复缺损螺栓。", "近拍法兰两侧的螺栓和连接面"),
     SUPPORT: Rule(("支吊架",), ("支架", "吊架", "吊杆", "管卡"), "核对支吊架及固定点的断裂、脱落或明显变形。",
                   "断裂|脱落|弯曲变形|明显变形", "完好|完整|牢固", "管道支撑异常", "检查支吊架和固定点并安排修复。", "拍清支吊架与固定点"),
-    MODE: Rule(("控制柜",), ("选择开关", "转换开关", "模式", "档位"), "仅在确认在用且需要自动值守时，读出选择开关实际指向。面板文字不代表当前模式。检修或工况不明则不判断。",
+    MODE: Rule(("控制柜",), ("选择开关", "转换开关", "模式", "档位"), "读取选择开关实际指向或成对的手自动指示灯，不靠面板文字猜模式。排除检修。",
                "指向手动|处于手动", "指向自动|处于自动", CABINET, "由值守人员核对控制模式和工况，按要求恢复自动启泵。", CABINET_SHOT),
     FAULT: Rule(("控制柜",), ("面板", "屏幕", "控制柜", "泵柜"), "读取当前故障报警文字。面板按钮、历史记录和单个灯色不算。",
                 "显示.{0,8}故障|提示.{0,8}故障", "显示正常|无故障", CABINET, "核对当前故障信息，安排维保排查。", CABINET_SHOT),
@@ -81,7 +81,7 @@ PARTS = tuple(dict.fromkeys(p for rule in RULES.values() for p in rule.parts))
 INVENTORY = (
     "只定位消防供水现场画面实际可见的部位，不做异常判断。part只从以下名称选："
     + "、".join(PARTS) + "。控制阀和压力表各最多三处，其余类别各用一个框概括，禁止重复。控制阀框住阀体、操作端和相连挂牌。"
-    "压力表的小旋塞不是主管控制阀；取压口仅指能明确看到的泵进出口测压安装位。"
+    "供水管道上的长柄蝶阀属于控制阀，框要包含手柄末端及相连管段。压力表的小旋塞不是主管控制阀；取压口仅指能明确看到的泵进出口测压安装位。"
     "仅看到消防泵电机、仪表或管道时禁止添加控制柜；只有看到带开关或面板的柜体才记控制柜。"
     "地面通道必须能看到可供行走的地面，画面边缘的一条窄缝不算。不要补全画面外或被遮挡部位。"
     '只返回JSON，坐标为原图千分制整数：{"bbox_format":"norm1000","parts":[{"part":"部位","bbox":[100,200,300,400]}]}'
@@ -108,6 +108,13 @@ def matches_supply(label, positive, fact):
     text = fact["text"]
     reading = fact["kind"] == "reading" and fact["readable"]
     absent = fact["kind"] == "absence" and fact["coverage_complete"]
+    if positive and label == DAMAGE and re.search("漆皮|掉漆|涂层|油漆|锈蚀", text) and not re.search("裂纹|破洞|断裂|破裂", text):
+        return False
+    if positive and label == RUST and re.search("吊架|支架|螺栓|污垢|轻微|少量|局部锈迹", text):
+        return False
+    if (positive and label == RUST and re.search("局部|部分区域|零星|点状", text)
+            and not re.search("严重|明显|大面积|成片|穿孔", text)):
+        return False
     if re.search("看不清|不清晰|遮挡|无法|推断|大概|模糊|疑似|不能|不确定|是否|可能|尚不明确", text):
         return False
     if label == VALVE:

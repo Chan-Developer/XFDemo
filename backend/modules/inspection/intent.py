@@ -11,7 +11,7 @@ from typing import Any
 from backend.modules.inspection.availability import ComponentError, invoke_required
 from backend.modules.inspection.facility_checks import EXTENDED_TYPES
 from backend.modules.inspection.utils import strip_reasoning, trim_output
-from backend.modules.inspection.image_evidence import image_review_content, review_box, conflicting_facility_evidence
+from backend.modules.inspection.image_evidence import candidate_regions, image_review_content, review_box, conflicting_facility_evidence
 from backend.modules.inspection.parser import extract_json_object
 
 
@@ -43,6 +43,17 @@ INTENT_PROMPT = """你是消防设施图片的对象分类器。
 """
 
 IMAGE_INTENT_MIN_CONFIDENCE = 0.65
+
+# 只在管网与接合器的证据冲突时使用。裁剪后的弯头容易被误读成带盖接口。
+PIPE_IDENTITY = """从原图追踪阀门两侧的管路去向，区分在线控制部件和外接水带的末端。
+先看管身是否连续穿过阀体，弯头末端是否通过一圈螺栓贴合在板壁、水箱或管道上。
+连接在壁面上的法兰、弯头、穿墙套管不是接入水带的自由端。管网中段带扳柄、齿盘的蝶阀、
+连续立管或通往水箱的管路选water_supply。外接水带的独立端口应朝向可接近空间，有独立接口端
+或清晰专用标志，选water_pump_connector。不能只凭并排数量推断。证据不足选unknown。
+请在区分依据中描述实际看到的连接关系。仅返回JSON：
+{"inspection_type":"water_supply|water_pump_connector|unknown","identity_status":"confirmed|uncertain",
+"scope_hint":"facility_checks","confidence":0.0,"evidence":"主体","distinguishing_evidence":"管路去向与端部结构",
+"bbox_format":"norm1000","evidence_bbox":[左,上,右,下]}，全图千分制整数。"""
 
 
 @dataclass(frozen=True)
@@ -129,6 +140,13 @@ def build_intent_messages(query: str, image: str | None, detections: dict | None
             '"scope_hint":"internal_components|appearance|outdoor|extinguisher|facility_checks|unknown", '
             '"evidence":"一句话说明实际可见主体"}'
         )
+        if any(r["name"] == "消防供水设施/管网蝶阀" for r in candidate_regions(detections)):
+            prompt += (
+                "特别区分供水管网与接合器：追踪管道两端。穿墙或接水箱且上下连续、"
+                "中间夹有法兰、齿盘和长柄蝶阀的直管属于water_supply。两根平行管不等于两只消防接口。"
+                "必须看到用于外接水带的接口端、盖帽或清晰设备标识才能认接合器，不能把弯头、"
+                "墙上套管或法兰螺栓当作接口。"
+            )
         prompt += (
             '\n另外必须输出 identity_status（confirmed或uncertain）、evidence_bbox '
             '（主体在原图中的[x1,y1,x2,y2]千分制整数，0到1000，另给出"bbox_format":"norm1000"），'
@@ -239,6 +257,7 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                     f"存在主体身份冲突：第一次判断为{initial.inspection_type}，但同一区域存在"
                     f"{competitor}的成组组件候选。请重新看原图及局部，逐项核对两种身份。"
                     "不得仅因为候选标签而改判，也不得重复第一次判断作为证据。"
+                    "供水管网与接合器冲突时，区分管道中段的蝶阀与向外开放供接水带的接口端。"
                     "单立柱、带盖侧接口、顶部手轮并不能单独排除水泵接合器；"
                     "盖帽遮住接口时不得臆测螺纹形式。不能凭空猜读标牌。"
                     "喷头与探测器冲突时，重新核对溅水盘、支架和格栅，不能把红色保护罩当成玻璃球。"
@@ -247,6 +266,8 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                     "若确实支持候选类型，请给出可见区分依据及原图区域；否则返回unknown等待人工确认。"
                     "仍使用前述JSON结构。"
                 )})
+                if {initial.inspection_type, competitor} == {"water_pump_connector", "water_supply"}:
+                    messages = [{"role": "user", "content": image_review_content(image, PIPE_IDENTITY)}]
                 second = invoke_required(model, messages)
                 resolved = parse_intent_output(second.content)
                 second_grounding = extract_json_object(second.content) or {}

@@ -226,7 +226,7 @@ class InspectionAgent:
                             "inspection_name": intent.display_name, "task": "facility_checks",
                             "raw_report": report, "structured_report": structured, "report": report,
                             "usage": usage, "yolo": raw,
-                            "trace": {"version": "image-evidence-v8", "inspectionType": intent.inspection_type,
+                            "trace": {"version": "image-evidence-v9", "inspectionType": intent.inspection_type,
                                       "inspectionName": intent.display_name, "stages": stages,
                                       "summary": {"final": {"scope": intent.display_name, "verdict": evidence_review["verdict"],
                                                             "labels": evidence_review["labels"]}},
@@ -685,7 +685,7 @@ class InspectionAgent:
             output=report_fields_for_trace(final_report), evidenceReview=evidence_review, usage=evidence_usage,
         ))
         trace = {
-            "version": "image-evidence-v8",
+            "version": "image-evidence-v9",
             "inspectionType": prepared["inspection_type"],
             "inspectionName": branch.name,
             "stages": stages,
