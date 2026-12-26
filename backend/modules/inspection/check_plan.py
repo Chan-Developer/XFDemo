@@ -69,7 +69,7 @@ def build_check_plan(branch, scope, detections):
     labels = BRANCH_LABELS.get(branch, [])
     if branch == "indoor_hydrant":
         labels = APPEARANCE_LABELS if scope == "箱体外观" else INTERNAL_LABELS
-    anchor = normalized_box(detections.get("subjectBox"))
+    anchor = normalized_box(detections.get("focusBox") or detections.get("subjectBox"))
     names = list(dict.fromkeys(
         r["name"] for r in candidate_regions(detections, include_review=True)
         if r["name"].startswith(PREFIXES.get(branch, ()))

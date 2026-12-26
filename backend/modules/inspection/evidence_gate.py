@@ -10,6 +10,7 @@ from typing import Any
 
 from backend.modules.inspection.availability import LOCAL, ComponentError, invoke_required
 from backend.modules.inspection.check_plan import build_check_plan, check_questions, inapplicable_fact
+from backend.modules.inspection.detail_reads import probe_alarm, probe_pressure
 from backend.modules.inspection.evidence_summary import render_evidence
 from backend.modules.inspection.facility_checks import EXTENDED_TERMS, EXTENDED_TYPES, REVIEW_FOCUS
 from backend.modules.inspection.focused_review import review_gaps
@@ -18,7 +19,8 @@ from backend.modules.inspection.visual_claims import (
     cylinder_defects, matches_claim, opposes_claim, verifies_dial,
 )
 from backend.modules.inspection.image_evidence import (
-    candidate_regions, conflicting_facility_evidence, dial_crops, image_review_content, normalized_box, review_box, same_subject,
+    candidate_regions, conflicting_facility_evidence, dial_crops, image_review_content, inspection_focus,
+    normalized_box, review_box, same_subject,
 )
 from backend.modules.inspection.parser import extract_json_object, labels_from_report
 from backend.modules.inspection.screening import maintenance_notes
@@ -413,6 +415,7 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
             review.update(checkPlan={"branch": branch, "scope": scope, "items": []}, supplyRegions=[])
             structured, public = render_evidence(review, scope)
             return structured, public, review, inventory_usage
+    detections = inspection_focus(detections, branch)
     plan = [] if observation_only else build_check_plan(branch, scope, detections)
     # 状态由独立读数判定，不允许通用外观检查借用挂牌或按钮文字。
     items = [item for item in plan if item["label"] not in STATE_PARTS]
@@ -491,7 +494,14 @@ def review_image_evidence(model: Any, image: str, branch: str, scope: str,
         review_states(model, image, review, usage, detections)
         _conclude(review, review["scopeComplete"])
     if detail_model is not None and branch == "fire_extinguisher":
-        _verify_dials(detail_model, image, review, detections, usage)
+        if PRESSURE in review["uncertain"] and not error and not review.get("followUp", {}).get("error"):
+            probe_pressure(detail_model, image, review, detections, usage)
+            _conclude(review, review["scopeComplete"])
+        else:
+            _verify_dials(detail_model, image, review, detections, usage)
+    if branch == "wet_alarm_valve" and not error and not observation_only and not review.get("followUp", {}).get("error"):
+        probe_alarm(model, image, review, detections, usage)
+        _conclude(review, review["scopeComplete"])
     if "followUp" in review:
         follow_up = review["followUp"]
         follow_up["resolved"] = [k for k in follow_up["resolved"] if k not in review["uncertain"]]

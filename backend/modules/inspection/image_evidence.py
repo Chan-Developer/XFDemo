@@ -68,6 +68,28 @@ def candidate_regions(result: dict | None, include_review: bool = False) -> list
     return (distinct + repeated)[:24]
 
 
+def inspection_focus(result, branch):
+    """识别框可能只覆盖阀体；仅用同一阀组的整机框补充取图范围，不改主体或证据坐标。"""
+    anchor = normalized_box(result.get("subjectBox"))
+    if branch != "wet_alarm_valve" or not anchor:
+        return result
+    groups = [r["bbox"] for r in candidate_regions(result)
+              if r["name"] == "湿式自动喷水灭火系统/湿式报警阀组" and r["confidence"] >= .7
+              and contains_detail(anchor, r["bbox"])]
+    if len(groups) != 1:
+        return result
+    return {**result, "focusBox": groups[0]}
+
+
+def contains_detail(box, owner):
+    """要求中心落在主体内且至少八成面积归属该主体，避免借用相邻实例。"""
+    x, y, r, b = box
+    left, top, right, bottom = owner
+    intersection = max(0, min(r, right)-max(x, left)) * max(0, min(b, bottom)-max(y, top))
+    return (left <= (x+r)/2 <= right and top <= (y+b)/2 <= bottom
+            and intersection >= .8 * (r-x) * (b-y))
+
+
 def conflicting_facility_evidence(branch: str, subject_box, result: dict | None) -> str | None:
     """Only flag coherent rival components at the selected subject's location.
 
@@ -155,7 +177,8 @@ def image_review_content(image: str, prompt: str, result: dict | None = None, *,
     if checks is not None:
         # 只把该主体、该检查项的候选作为局部提示；原始全图始终保留。
         names = {name for item in checks for name in item["components"]}
-        anchor = normalized_box((result or {}).get("subjectBox"))
+        source = result or {}
+        anchor = normalized_box(source.get("focusBox") or source.get("subjectBox"))
         regions = [r for r in regions if r["name"] in names and (not anchor or same_subject(r["bbox"], anchor))]
         if "supplyRegions" in (result or {}):
             # 原图定位是核验线索，不伪造 YOLO 置信度或修改前端检测框数量。
@@ -171,17 +194,27 @@ def image_review_content(image: str, prompt: str, result: dict | None = None, *,
         return parts
     # Small identity/reading regions receive priority. Crops never invent resolution.
     priority = ("压力指示器", "铭牌", "状态转换开关", "点型火灾探测器", "洒水喷头/", "消防水枪", "控制柜", "接合器/本体")
-    selected = sorted(regions, key=lambda item: not any(term in item["name"] for term in priority))[:6]
+    def crop_order(item):
+        name = item["name"]
+        if name.endswith(("转换开关细节", "灯排", "报警管路控制阀")):
+            return 0
+        return 1 if any(term in name for term in priority) else 2
+    selected = sorted(regions, key=crop_order)[:6]
     width, height = original.size
     for item in selected:
         x1, y1, x2, y2 = item["bbox"]
-        crop = original.crop((max(0, int(x1 * width) - 8), max(0, int(y1 * height) - 8),
-                              min(width, math.ceil(x2 * width) + 8), min(height, math.ceil(y2 * height) + 8)))
+        # 支管检测框常只包住阀杆，必须保留手柄端点和一段相连管道。
+        margin = 8
+        if close_up and item["name"].endswith(("报警管路", "报警管路控制阀", "进水口控制阀", "出水口控制阀")):
+            margin = max(8, round(.65 * max((x2-x1)*width, (y2-y1)*height)))
+        crop = original.crop((max(0, int(x1 * width) - margin), max(0, int(y1 * height) - margin),
+                              min(width, math.ceil(x2 * width) + margin), min(height, math.ceil(y2 * height) + margin)))
         native_size = crop.size
         crop.thumbnail((768, 768))
-        if close_up and max(native_size) < 320:
+        minimum = 512 if item["name"].endswith(("转换开关细节", "灯排")) else 320
+        if close_up and max(native_size) < minimum:
             # 仅改变补核时的展示尺寸，证据校验仍使用原图坐标和原始像素。
-            scale = min(8, 320 / max(native_size))
+            scale = min(8, minimum / max(native_size))
             crop = crop.resize(tuple(round(v * scale) for v in native_size), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
         crop.save(buffer, format="JPEG", quality=92)

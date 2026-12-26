@@ -58,6 +58,9 @@ UNKNOWN_REPORT = """一、检测结论：无法判断
 请重新拍摄消防设施主体及其关键部位，确保设备轮廓、标识和组件清晰可见。"""
 
 
+TRACE_VERSION = "image-evidence-v10-m3"
+
+
 def expected_scope_for_branch(branch_key: str, task: str) -> str:
     if branch_key == "outdoor_hydrant":
         return "室外消火栓"
@@ -226,7 +229,7 @@ class InspectionAgent:
                             "inspection_name": intent.display_name, "task": "facility_checks",
                             "raw_report": report, "structured_report": structured, "report": report,
                             "usage": usage, "yolo": raw,
-                            "trace": {"version": "image-evidence-v9", "inspectionType": intent.inspection_type,
+                            "trace": {"version": TRACE_VERSION, "inspectionType": intent.inspection_type,
                                       "inspectionName": intent.display_name, "stages": stages,
                                       "summary": {"final": {"scope": intent.display_name, "verdict": evidence_review["verdict"],
                                                             "labels": evidence_review["labels"]}},
@@ -255,7 +258,7 @@ class InspectionAgent:
                 prepared["inspection_name"] = "无法判断"
                 prepared["intent"] = route_trace_payload(intent, route_meta)
                 trace = {
-                    "version": "image-only-router-v3",
+                    "version": TRACE_VERSION,
                     "inspectionType": "unknown",
                     "inspectionName": "无法判断",
                     "stages": stages,
@@ -685,7 +688,7 @@ class InspectionAgent:
             output=report_fields_for_trace(final_report), evidenceReview=evidence_review, usage=evidence_usage,
         ))
         trace = {
-            "version": "image-evidence-v9",
+            "version": TRACE_VERSION,
             "inspectionType": prepared["inspection_type"],
             "inspectionName": branch.name,
             "stages": stages,
