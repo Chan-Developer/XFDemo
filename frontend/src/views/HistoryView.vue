@@ -1,17 +1,16 @@
 <script setup>
 import { fetchInspectionTask } from '@/api'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ImageOff, RotateCcw, Trash2, ChevronDown, ClipboardCheck, FileText, History, Workflow, X } from 'lucide-vue-next'
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ImageOff, RotateCcw, Trash2, ChevronDown, ClipboardCheck, FileText, Workflow, X } from 'lucide-vue-next'
 import {
   clearInspectionHistory,
   deleteInspectionHistory,
   fetchInspectionHistory
 } from '@/api'
-import ReportViewer from '@/components/report/ReportViewer.vue'
+import ReportAnswers from '@/components/report/ReportAnswers.vue'
 import { verdictLabels } from '@/components/report/verdict'
-import { reviewKind, reviewLabel, reviewLabels, useReportReview } from '@/components/report/review'
+import { answerSource, reviewLabel, reviewLabels, useReportReview } from '@/components/report/review'
 import ReportRevisionDialog from '@/components/report/ReportRevisionDialog.vue'
-import RevisionTimeline from '@/components/report/RevisionTimeline.vue'
 import ComponentLegend from '@/components/history/ComponentLegend.vue'
 import ComponentOverlay from '@/components/history/ComponentOverlay.vue'
 import ReviewBadge from '@/components/history/ReviewBadge.vue'
@@ -89,10 +88,6 @@ const resetFilters = () => {
   page.value = 1
 }
 
-const labelsOf = (record) => {
-  const labels = [...(record.labels || []), ...(record.suspectedLabels || []).map(label => '疑似：' + label)]
-  return labels.length ? labels : [record.verdict === verdictLabels.suspected ? '疑似线索见报告' : ui.noLabels]
-}
 const traceStagesOf = (record) => record.trace?.stages || []
 const traceIssuesOf = (record) => record.trace?.summary?.issues || []
 const formatDuration = (value) => value == null ? '未记录' :
@@ -213,29 +208,16 @@ const canShowImage = (record) => {
   return Boolean(url && !failedImages.value.has(url))
 }
 
-const reportRevisionCount = (record) => Number(record?.reportRevisionSummary?.count || 0)
-const hasReportCorrection = (record) => Boolean(record?.reportRevisionSummary?.hasCorrection)
-const modelVerdictOf = record => record.modelVerdict || verdictLabels[record.modelReportDocument?.verdict]
-const reportSource = record => ({
-  pending: '模型原稿',
-  confirmed: '模型原稿 · 人工已确认',
-  edited: '修订稿 · 与原判一致',
-  rejudged: '人工改判稿',
-  restored: '模型原稿 · 已恢复'
-})[reviewKind(record.reportRevisionSummary)]
-const findingsChanged = (record) => record.reportRevisionSummary?.findingsChanged ?? hasReportCorrection(record)
-const latestReportRevision = (record) => record?.reportRevisionSummary?.latest || null
-const reportRevisionsOf = (record) => record?.reportRevisions || []
-const reviewNoteOf = (record) => latestReportRevision(record)?.reviewNote || ''
+const reportSource = record => answerSource(record) === 'review' ? '复核答案生效' : 'AI 原答生效'
 
 const {
   revisionRecord, revisionSaving, revisionError, revisionMessage, openReview, closeReview, saveReportRevision
 } = useReportReview((id, state) => {
   const current = payload.value.records.find(record => record.id === id)
-  if (current) Object.assign(current, state)
+  if (current && current.reportRevisionSummary?.count <= state.reportRevisionSummary.count) Object.assign(current, state)
   // 修订后可能不再符合筛选条件，重新取本页的总数、标签和当前页码。
   loadHistory()
-})
+}, loadHistory)
 const deleteRecord = async (record) => {
   if (!record?.id || !window.confirm(ui.deleteConfirm)) return
   deletingId.value = record.id
@@ -462,10 +444,6 @@ onUnmounted(() => {
                   <dt>{{ ui.scope }}</dt>
                   <dd>{{ record.scope || (record.identityNote ? '设施类型待确认' : ui.unknown) }}</dd>
                 </div>
-                <div v-if="reviewKind(record.reportRevisionSummary) === 'rejudged'" class="verdict-change">
-                  <dt>结论变化</dt>
-                  <dd>模型原判：{{ modelVerdictOf(record) }} → 人工改判：<strong>{{ record.verdict }}</strong></dd>
-                </div>
                 <div>
                   <dt>{{ ui.query }}</dt>
                   <dd>{{ record.query }}</dd>
@@ -479,61 +457,7 @@ onUnmounted(() => {
                   <ChevronDown class="history-action__chevron" :size="16" :stroke-width="2" />
                 </summary>
                 <div class="history-report__content">
-                  <ReportViewer
-                    :image="previewUrlOf(record)"
-                    :document="record.effectiveReportDocument"
-                    :text="record.effectiveResponse || record.response"
-                  />
-                  <details v-if="hasReportCorrection(record)" class="history-report__original">
-                    <summary>查看模型原始报告</summary>
-                    <ReportViewer
-                      :image="previewUrlOf(record)"
-                      :document="record.modelReportDocument"
-                      :text="record.modelResponse || record.response"
-                    />
-                  </details>
-                </div>
-              </details>
-              <p v-if="record.identityNote && !findingsChanged(record)" class="history-conflict">
-                {{ record.identityNote.reason }}{{ record.identityNote.advice }}
-              </p>
-              <div v-else-if="!findingsChanged(record)" class="history-labels">
-                <span v-for="label in labelsOf(record)" :key="`${record.id}-${label}`">{{ label }}</span>
-              </div>
-              <p v-else class="history-card__manual-note">报告已人工修订，以完整报告为准。</p>
-              <section :class="['history-review-note', { 'history-review-note--empty': !reviewNoteOf(record) }]">
-                <div class="history-review-note__heading">
-                  <span class="history-review-note__icon">
-                    <ClipboardCheck :size="16" :stroke-width="2" />
-                  </span>
-                  <strong>复核说明</strong>
-                  <span v-if="latestReportRevision(record)" class="history-review-note__meta">
-                    {{ latestReportRevision(record).createdText }} ·
-                    {{ latestReportRevision(record).editor?.name || '当前用户' }}
-                  </span>
-                </div>
-                <p>{{ reviewNoteOf(record) || (reportRevisionCount(record) ? '未填写复核说明。' : '当前报告待复核。') }}</p>
-                <details v-if="record.reviews?.length" class="legacy-reviews">
-                  <summary>旧版复核意见（{{ record.reviews.length }}）</summary>
-                  <p v-for="item in record.reviews" :key="item.id">
-                    <strong>{{ item.reviewer }} · {{ item.createdText }}</strong>
-                    <span v-if="item.acceptModelResult != null">{{ item.acceptModelResult ? '认可原结果' : '不认可原结果' }}</span>
-                    <span v-if="item.correctedVerdict">建议结论：{{ verdictLabels[item.correctedVerdict] || item.correctedVerdict }}</span>
-                    <span v-if="item.correctedLabels?.length">建议标签：{{ item.correctedLabels.join('、') }}</span>
-                    <span v-if="item.errorSource">错误来源：{{ item.errorSource }}</span>
-                    <span v-if="item.comment">{{ item.comment }}</span>
-                  </p>
-                </details>
-              </section>
-              <details v-if="reportRevisionCount(record)" class="history-revisions">
-                <summary class="history-action">
-                  <span class="history-action__icon"><History :size="16" :stroke-width="2" /></span>
-                  <strong class="history-action__label">复核记录</strong>
-                  <span class="history-action__meta">{{ reportRevisionCount(record) }} 次复核</span>
-                  <ChevronDown class="history-action__chevron" :size="16" :stroke-width="2" />
-                </summary>
-                <div class="history-revisions__body">
-                  <RevisionTimeline :revisions="reportRevisionsOf(record)" :model-verdict="modelVerdictOf(record)" />
+                  <ReportAnswers :record="record" :image="previewUrlOf(record)" />
                 </div>
               </details>
               <details class="history-trace">
@@ -717,35 +641,6 @@ button:disabled { opacity:.45; cursor:default; }
   overflow-wrap: anywhere;
 }
 
-.history-labels {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-xs);
-}
-
-.history-labels span {
-  padding: 3px var(--spacing-sm);
-  border-radius: var(--radius-full);
-  background: var(--color-primary-subtle);
-  color: var(--color-primary-dark);
-  font-size: var(--font-size-xs);
-  line-height: 1.35;
-}
-
-.history-card__manual-note {
-  margin: 0;
-  padding: 8px 10px;
-  border-left: 3px solid #d79b2e;
-  background: #fff8eb;
-  color: #815b18;
-  font-size: var(--font-size-xs);
-  line-height: 1.55;
-}
-
-
-
-
-.history-revisions,
 .history-trace,
 .history-report {
   border-top: 1px solid var(--color-gray-100);
@@ -821,70 +716,6 @@ details[open] > .history-action {
 details[open] > .history-action .history-action__chevron {
   color: var(--color-primary);
   transform: rotate(180deg);
-}
-
-.history-review-note {
-  display: grid;
-  gap: 9px;
-  margin-top: 2px;
-  padding: 13px 14px;
-  border: 1px solid #e4e5e8;
-  border-radius: var(--radius-md);
-  background: #fff;
-}
-
-.history-review-note__heading {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.history-review-note__icon {
-  display: grid;
-  width: 28px;
-  height: 28px;
-  place-items: center;
-  flex: 0 0 auto;
-  border-radius: 6px;
-  background: var(--color-primary-subtle);
-  color: var(--color-primary);
-}
-
-.history-review-note strong {
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-}
-
-.history-review-note__meta {
-  margin-left: auto;
-  color: var(--text-secondary);
-  font-size: var(--font-size-xs);
-  text-align: right;
-}
-
-.history-review-note p {
-  margin: 0;
-  padding-left: 40px;
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  line-height: 1.65;
-  white-space: pre-wrap;
-}
-
-.legacy-reviews { margin-top:12px; font-size:13px; }
-.legacy-reviews summary { cursor:pointer; }
-.legacy-reviews span { display:block; }
-.history-review-note--empty {
-  background: #fafafa;
-}
-
-.history-review-note--empty p {
-  color: var(--text-tertiary);
-}
-
-.history-revisions__body {
-  margin-top: var(--spacing-sm);
-  padding: 4px 10px;
 }
 
 .history-trace__body {
@@ -1002,34 +833,6 @@ details[open] > .history-action .history-action__chevron {
   font-size: var(--font-size-sm);
 }
 
-.history-report__original {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--color-gray-100);
-}
-
-.history-report__original > summary {
-  color: var(--text-secondary);
-  font-size: var(--font-size-xs);
-  font-weight: 650;
-  cursor: pointer;
-}
-
-.history-report__original[open] > summary {
-  margin-bottom: 16px;
-  color: var(--color-primary-dark);
-}
-
-.history-conflict {
-  margin: 0;
-  border-left: 3px solid #bd802a;
-  padding: 7px 10px;
-  background: #fff8ef;
-  color: #764716;
-  font-size: 13px;
-  line-height: 1.65;
-}
-
 .history-preview {
   position: fixed;
   inset: 0;
@@ -1129,9 +932,7 @@ details[open] > .history-action .history-action__chevron {
   .history-preview { padding:10px; }
   .history-preview__dialog { width:100%; padding:14px; min-width:0; }
   .history-preview__meta { overflow-wrap:anywhere; gap:6px 12px; }
-  .history-review-note__heading, .history-trace__stage-heading { align-items:flex-start; flex-wrap:wrap; }
-  .history-review-note__meta { width:100%; margin-left:40px; text-align:left; }
-  .history-review-note p { padding-left:0; }
+  .history-trace__stage-heading { align-items:flex-start; flex-wrap:wrap; }
 }
 @media(max-width:480px) {
   .reading-head { display:grid; grid-template-columns:auto 1fr 35px 35px; }

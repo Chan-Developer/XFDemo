@@ -1,7 +1,7 @@
 <script setup>
 import { History } from 'lucide-vue-next'
 import { reviewAction } from './review'
-import { visibleConclusion } from './observation'
+import ReportViewer from './ReportViewer.vue'
 import { verdictLabels } from './verdict'
 
 const props = defineProps({
@@ -40,12 +40,9 @@ const fieldLabels = {
           {{ previousVerdict(index) }} → {{ verdictLabels[revision.document?.verdict] }}
         </p>
         <p>{{ revision.reviewNote }}</p>
-        <details v-if="revision.document && revision.changedFields?.length">
-          <summary>本次修改：{{ revision.changedFields.map(field => fieldLabels[field]).join('、') }}</summary>
-          <p v-for="field in revision.changedFields" :key="field">
-            <b>{{ fieldLabels[field] }}：</b>{{ field === 'verdict' ? verdictLabels[revision.document.verdict] :
-              field === 'conclusion' ? visibleConclusion(revision.document) : revision.document[field] }}
-          </p>
+        <details v-if="revision.document">
+          <summary>查看 v{{ revision.version }} 完整答案<span v-if="revision.changedFields?.length"> · 修改：{{ revision.changedFields.map(field => fieldLabels[field]).join('、') }}</span></summary>
+          <ReportViewer :document="revision.document" />
         </details>
       </div>
     </article>
@@ -108,7 +105,7 @@ const fieldLabels = {
   font-size: 12px;
 }
 
-.revision-timeline__content p {
+.revision-timeline__content > p {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 7px 0 0;
@@ -116,8 +113,8 @@ const fieldLabels = {
   font-size: 14px;
   line-height: 1.65;
 }
-.revision-timeline__content summary {
-  margin-top: 8px;
+.revision-timeline__content > details > summary {
+  margin: 8px 0;
   cursor: pointer;
   color: #385877;
   font-size: 14px;

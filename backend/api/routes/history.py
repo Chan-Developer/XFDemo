@@ -8,16 +8,23 @@ from backend.modules.history.inspection_history import (
     delete_review,
     get_history_record,
     list_history,
-    list_reviews,
+    review_state,
     send_history_image,
 )
 from backend.modules.history.report_revision import (
     RevisionConflictError,
-    create_report_revision,
-    report_revision_state,
+    history_write,
+    save_report_revision,
 )
 
 history_bp = Blueprint("history", __name__)
+
+
+@history_bp.after_request
+def no_cached_answers(response):
+    if request.endpoint != "history.history_image":
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @history_bp.get("/history/inspections")
@@ -34,11 +41,13 @@ def inspection_history():
 
 
 @history_bp.delete("/history/inspections")
+@history_write()
 def clear_inspection_history():
     return jsonify(clear_history())
 
 
 @history_bp.delete("/history/inspections/<record_id>")
+@history_write()
 def delete_inspection_history(record_id):
     try:
         return jsonify(delete_history_record(record_id))
@@ -48,31 +57,41 @@ def delete_inspection_history(record_id):
 
 @history_bp.get("/history/inspections/<record_id>/reviews")
 def inspection_reviews(record_id):
-    return jsonify(list_reviews(record_id))
+    try:
+        state = review_state(get_history_record(record_id))
+        return jsonify(records=state["reviews"], total=len(state["reviews"]), **state)
+    except KeyError:
+        return jsonify({"error": "history record not found"}), 404
 
 
 @history_bp.get("/history/inspections/<record_id>/revisions")
 def inspection_report_revisions(record_id):
     try:
         record = get_history_record(record_id)
-        return jsonify(report_revision_state(record))
+        return jsonify(review_state(record))
     except KeyError:
         return jsonify({"error": "history record not found"}), 404
 
 
 @history_bp.post("/history/inspections/<record_id>/revisions")
+@history_write()
 def create_inspection_report_revision(record_id):
+    return _save_revision(record_id, request.get_json(silent=True))
+
+
+def _save_revision(record_id, payload):
     try:
         record = get_history_record(record_id)
-        revision = create_report_revision(
+        revision, created = save_report_revision(
             record,
-            request.get_json(silent=True) or {},
+            payload,
             g.current_user,
         )
         return jsonify({
             "revision": revision,
-            **report_revision_state(record),
-        }), 201
+            "replayed": not created,
+            **review_state(record),
+        }), 201 if created else 200
     except RevisionConflictError as exc:
         return jsonify({"error": str(exc)}), 409
     except ValueError as exc:
@@ -82,15 +101,18 @@ def create_inspection_report_revision(record_id):
 
 
 @history_bp.post("/history/inspections/<record_id>/reviews")
+@history_write()
 def create_inspection_review(record_id):
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"error": "复核请求格式错误"}), 400
+    if "document" in payload:
+        return _save_revision(record_id, payload)
     user = g.current_user
     payload["reviewer"] = user.get("displayName") or user.get("username") or user.get("id")
     payload["recordId"] = record_id
     try:
-        return jsonify(create_review(payload))
+        return jsonify(create_review(payload, user.get("id")))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except KeyError:
@@ -98,6 +120,7 @@ def create_inspection_review(record_id):
 
 
 @history_bp.delete("/history/reviews/<review_id>")
+@history_write()
 def delete_inspection_review(review_id):
     try:
         return jsonify(delete_review(review_id))

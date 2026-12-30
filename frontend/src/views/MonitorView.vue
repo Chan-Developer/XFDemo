@@ -1,6 +1,8 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { fetchInspectionMonitor } from '@/api'
+import ReportAnswers from '@/components/report/ReportAnswers.vue'
+import { reviewLabel, useReviewUpdates } from '@/components/report/review'
 
 const loading = ref(false)
 const error = ref('')
@@ -41,7 +43,8 @@ const cards = computed(() => [
 const records = computed(() => payload.value.records || payload.value.recent || [])
 const formatDuration = (value) => `${Number(value || 0)}ms`
 const issuesOf = (record) => record.trace?.summary?.issues || []
-const labelsOf = (record) => record.labels?.length ? record.labels.join('\uff1b') : ui.noLabels
+const labelsOf = (record) => record.reportRevisionSummary?.findingsChanged ? '以人工复核答案为准'
+  : [...(record.labels || []), ...(record.suspectedLabels || []).map(label => '疑似：' + label)].join('；') || ui.noLabels
 const stageText = (stage) => `${stage.title}\uff1a${ui.avg} ${formatDuration(stage.avgDurationMs)} / ${stage.count} ${ui.times}`
 
 const loadMonitor = async () => {
@@ -57,6 +60,7 @@ const loadMonitor = async () => {
 }
 
 onMounted(loadMonitor)
+useReviewUpdates(loadMonitor)
 </script>
 
 <template>
@@ -102,7 +106,7 @@ onMounted(loadMonitor)
             <div>
               <div class="monitor-record__top">
                 <strong>{{ record.id }}</strong>
-                <span>{{ record.verdict || ui.unknown }}</span>
+                <span>{{ reviewLabel(record.reportRevisionSummary) }} · {{ record.verdict || ui.unknown }}</span>
               </div>
               <p>{{ record.createdText }} / {{ record.scope || ui.unknownScope }}</p>
               <p>{{ labelsOf(record) }}</p>
@@ -110,6 +114,10 @@ onMounted(loadMonitor)
                 <span v-for="issue in issuesOf(record)" :key="`${record.id}-${issue.type}`">{{ issue.title }}</span>
                 <span v-if="!issuesOf(record).length">{{ ui.noIssue }}</span>
               </div>
+              <details class="monitor-answer">
+                <summary>查看报告</summary>
+                <ReportAnswers :record="record" />
+              </details>
             </div>
           </article>
         </div>
@@ -138,7 +146,8 @@ onMounted(loadMonitor)
 .monitor-stages, .monitor-records { display: grid; gap: var(--spacing-md); }
 .monitor-stage { display: flex; justify-content: space-between; gap: var(--spacing-md); padding: var(--spacing-md); border-left: 4px solid var(--color-primary); border-radius: var(--radius-md); background: var(--bg-secondary); }
 .monitor-record { display: grid; grid-template-columns: 160px minmax(0, 1fr); overflow: hidden; }
-.monitor-record img { width: 100%; height: 100%; min-height: 128px; object-fit: cover; background: var(--bg-tertiary); }
+.monitor-record > img { width: 100%; height: 140px; object-fit: contain; background: var(--bg-tertiary); }
+.monitor-answer summary { margin-block: 10px; cursor: pointer; font-size: 14px; color: #385877; }
 .monitor-record > div { min-width: 0; padding: var(--spacing-md); }
 .monitor-record__top { display: flex; justify-content: space-between; gap: var(--spacing-md); }
 .monitor-record__top strong, .monitor-record p { overflow-wrap: anywhere; }

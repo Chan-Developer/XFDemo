@@ -1,14 +1,14 @@
 <script setup>
 import { ref, computed, onBeforeUnmount, onMounted } from 'vue'
 import { ClipboardCheck } from 'lucide-vue-next'
-import { submitInspection, fetchInspectionTask, dismissInspection, fileToBase64 } from '@/api'
-import { useReportReview, reviewLabel } from '@/components/report/review'
+import { submitInspection, fetchInspectionTask, fetchInspectionRevisions, dismissInspection, fileToBase64 } from '@/api'
+import { useReportReview } from '@/components/report/review'
 import { createRequestId } from '@/api/requestId'
 import ImageUploader from '@/components/ImageUploader.vue'
 import ModelHeartbeat from '@/components/ModelHeartbeat.vue'
 import LoadingSpinner from '@/components/LoadingSpinner.vue'
-import ReportEditor from '@/components/report/ReportEditor.vue'
-import ReportViewer from '@/components/report/ReportViewer.vue'
+import ReportRevisionDialog from '@/components/report/ReportRevisionDialog.vue'
+import ReportAnswers from '@/components/report/ReportAnswers.vue'
 
 const imageBase64 = ref('')
 const imageName = ref('')
@@ -23,11 +23,21 @@ const abortController = ref(null)
 const historyRecord = ref(null)
 const {
   revisionRecord: editingReport, revisionSaving, revisionError, revisionMessage, openReview, closeReview, saveReportRevision
-} = useReportReview((id, state) => {
+} = useReportReview(updateReview, async id => {
   if (historyRecord.value?.id !== id) return
+  try {
+    updateReview(id, await fetchInspectionRevisions(id))
+  } catch {
+    if (historyRecord.value?.id === id) revisionMessage.value = '复核状态同步失败，请刷新页面。'
+  }
+})
+
+function updateReview(id, state) {
+  if (historyRecord.value?.id !== id) return
+  if (historyRecord.value.reportRevisionSummary?.count > state.reportRevisionSummary.count) return
   historyRecord.value = { ...historyRecord.value, ...state }
   result.value = state.effectiveResponse
-})
+}
 const restoring = ref(true)
 let taskId = ''
 let retryTimer
@@ -226,16 +236,6 @@ const handleSubmit = async () => {
   }
 }
 
-const currentReportDocument = computed(() => (
-  historyRecord.value?.effectiveReportDocument || null
-))
-const modelReportDocument = computed(() => (
-  historyRecord.value?.modelReportDocument || currentReportDocument.value
-))
-const latestRevisionId = computed(() => (
-  historyRecord.value?.reportRevisionSummary?.latest?.id || ''
-))
-
 onBeforeUnmount(() => {
   disposed = true
   clearTimeout(retryTimer)
@@ -345,31 +345,17 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Result State -->
-            <div v-else-if="result || isLoading" :key="editingReport ? 'edit' : 'view'" class="inspect__result">
+            <div v-else-if="result || isLoading" class="inspect__result">
               <div v-if="isLoading && result" class="inspect__streaming-status">
                 <LoadingSpinner size="sm" />
                 <span>AI 正在流式生成检测报告...</span>
               </div>
               <p v-if="revisionMessage && !editingReport" class="inspect__revision-message">{{ revisionMessage }}</p>
-              <ReportEditor
-                v-if="editingReport && currentReportDocument && modelReportDocument"
-                class="inspect__editor"
-                :model-value="currentReportDocument"
-                :model-document="modelReportDocument"
-                :base-revision-id="latestRevisionId"
-                :saving="revisionSaving"
-                :error="revisionError"
-                @save="saveReportRevision"
-                @cancel="closeReview"
-              />
-              <ReportViewer
-                v-else-if="result"
-                class="inspect__result-content"
+              <ReportAnswers
+                v-if="result && historyRecord"
+                :record="historyRecord"
                 :image="imageBase64"
                 :image-name="imageName"
-                :document="currentReportDocument"
-                :text="result"
-                :review-status="reviewLabel(historyRecord?.reportRevisionSummary)"
               />
               <div v-if="false && traceResult" class="inspect__trace-card">
                 <div class="inspect__trace-head">
@@ -457,6 +443,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <ReportRevisionDialog
+      v-if="editingReport"
+      :record="editingReport"
+      :saving="revisionSaving"
+      :error="revisionError"
+      @save="saveReportRevision"
+      @cancel="closeReview"
+    />
   </div>
 </template>
 
@@ -777,32 +771,6 @@ onBeforeUnmount(() => {
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
   container: report / size;
-}
-
-.inspect__editor {
-  margin: 0;
-  padding: 0;
-  border: none;
-  background: transparent;
-}
-
-.inspect__editor :deep(.report-editor__fields .report-editor__segments) {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.inspect__editor :deep(.report-editor__segments span) {
-  padding: 0 4px;
-}
-
-@container report (width < 480px) {
-  .inspect__editor :deep(.report-editor__fields .report-editor__segments) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .inspect__editor :deep(.report-editor__button) {
-    padding-inline: 8px;
-    font-size: var(--font-size-sm);
-  }
 }
 
 .inspect__streaming-status {

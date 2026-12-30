@@ -29,6 +29,7 @@ from backend.modules.history.report_document import VERDICT_LABELS, parse_report
 from backend.modules.history.report_revision import (
     clear_report_revisions,
     delete_report_revisions_for_record,
+    history_write,
     report_revisions_by_record,
     report_revision_state,
 )
@@ -205,9 +206,9 @@ def append_history(data, response, usage=None, finish_reason="", task="", yolo=N
         "trace": trace or {},
         **parsed,
     }
-    with INSPECTION_HISTORY_FILE.open("a", encoding="utf-8") as handle:
+    with history_write(INSPECTION_HISTORY_DIR), INSPECTION_HISTORY_FILE.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return {**record, **report_revision_state(record)}
+    return {**record, **review_state(record, [], [])}
 
 
 def read_history_records(reverse=True):
@@ -272,6 +273,26 @@ def trace_has_issue(record, issue_type):
     return any(issue.get("type") == issue_type for issue in trace_issues(record))
 
 
+def review_state(record, revisions=None, feedback=None):
+    """同一检测在首屏、任务恢复、历史与复核接口使用相同的答案和来源。"""
+    state = report_revision_state(record, revisions)
+    if feedback is None:
+        feedback = list_reviews(record["id"])["records"]
+    trace = record.get("trace") or {}
+    identity = None
+    if trace.get("inspectionType") == "unknown":
+        for stage in reversed(trace.get("stages") or []):
+            if stage.get("name") == "image_type_review":
+                identity = identity_conflict_note(stage)
+                break
+    state.update(
+        reviews=feedback, reviewSummary=summarize_reviews(feedback),
+        modelIdentityNote=identity,
+        identityNote=None if state["reportRevisionSummary"]["findingsChanged"] else identity,
+    )
+    return state
+
+
 def list_history(page, page_size, verdict_filter="", query="", review_status=""):
     records = []
     start = (page - 1) * page_size
@@ -286,9 +307,10 @@ def list_history(page, page_size, verdict_filter="", query="", review_status="")
         source = source[start:start + page_size]
     for original_record in source:
         record = dict(original_record)
-        revision_state = report_revision_state(
+        revision_state = review_state(
             record,
             grouped_revisions.get(str(record.get("id") or ""), []),
+            grouped_reviews.get(record.get("id") or "", []),
         )
         record.update(revision_state)
         if verdict_filter and record.get("verdict") != verdict_filter:
@@ -325,15 +347,6 @@ def list_history(page, page_size, verdict_filter="", query="", review_status="")
         if record.get("imageName"):
             separator = "&" if "?" in record["imageUrl"] else "?"
             record["previewImageUrl"] = record["imageUrl"] + separator + "preview=1"
-        trace = record.get("trace") or {}
-        if trace.get("inspectionType") == "unknown" and not revision_state["reportRevisionSummary"]["findingsChanged"]:
-            for stage in reversed(trace.get("stages") or []):
-                if stage.get("name") == "image_type_review":
-                    record["identityNote"] = identity_conflict_note(stage)
-                    break
-        record_reviews = grouped_reviews.get(record.get("id") or "", [])
-        record["reviews"] = record_reviews
-        record["reviewSummary"] = summarize_reviews(record_reviews)
         records.append(record)
     return {"records": records, "total": total, "page": page, "page_size": page_size, "pages": (total + page_size - 1) // page_size}
 
@@ -461,7 +474,7 @@ def summarize_reviews(reviews):
     }
 
 
-def create_review(data):
+def create_review(data, reviewer_id=""):
     payload = data or {}
     record_id = _compact_text(payload.get("recordId"), 80)
     if not record_id:
@@ -495,6 +508,7 @@ def create_review(data):
         "createdAt": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
         "createdText": now_text(),
         "reviewer": _compact_text(payload.get("reviewer") or "\u4eba\u5de5\u590d\u6838", 80),
+        "reviewerId": str(reviewer_id),
         "acceptModelResult": accepted,
         "correctedVerdict": _compact_text(payload.get("correctedVerdict"), 40),
         "correctedLabels": corrected_labels,
@@ -502,6 +516,12 @@ def create_review(data):
         "comment": _compact_text(payload.get("comment"), 2000),
         "useForTraining": payload.get("useForTraining") is True,
     }
+    # 老接口只保存意见，不能把不完整的建议当成正式复核答案。
+    fields = ("reviewerId", "acceptModelResult", "correctedVerdict", "correctedLabels",
+              "errorSource", "comment", "useForTraining")
+    for previous in list_reviews(record_id)["records"]:
+        if all(previous.get(field) == review[field] for field in fields):
+            return previous
     INSPECTION_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     with INSPECTION_REVIEW_FILE.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(review, ensure_ascii=False) + "\n")
@@ -567,8 +587,11 @@ def inspection_monitor_stats(limit):
         stages.append({**bucket, "avgDurationMs": round(bucket["totalDurationMs"] / count)})
     stages.sort(key=lambda item: item["name"])
     recent = []
+    revisions = report_revisions_by_record()
+    feedback = reviews_by_record()
     for record in records[:30]:
         item = dict(record)
+        item.update(review_state(record, revisions.get(record["id"], []), feedback.get(record["id"], [])))
         image_name = item.get("imageName") or ""
         if image_name:
             item["imageUrl"] = versioned_image_url("/api/history/image/", INSPECTION_HISTORY_IMAGE_DIR / image_name)

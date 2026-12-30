@@ -9,4 +9,6 @@ monitor_bp = Blueprint("monitor", __name__)
 @monitor_bp.get("/monitor/inspection-stats")
 def inspection_stats():
     limit = as_int(request.args.get("limit"), 200, 1, 2000)
-    return jsonify(inspection_monitor_stats(limit))
+    response = jsonify(inspection_monitor_stats(limit))
+    response.headers["Cache-Control"] = "private, no-store"
+    return response

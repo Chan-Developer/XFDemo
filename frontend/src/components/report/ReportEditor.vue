@@ -10,6 +10,7 @@ const props = defineProps({
   modelValue: { type: Object, required: true },
   modelDocument: { type: Object, required: true },
   baseRevisionId: { type: String, default: '' },
+  source: { type: String, default: 'model' },
   saving: Boolean,
   error: { type: String, default: '' }
 })
@@ -74,7 +75,7 @@ const save = () => {
 <template>
   <form class="report-editor" @submit.prevent="save">
     <div class="report-editor__topline">
-      <h3>人工复核</h3>
+      <h3>人工复核 <small>当前生效：{{ source === 'review' ? '复核答案' : 'AI 原答' }}</small></h3>
       <button class="report-editor__icon" type="button" title="取消复核" aria-label="取消复核"
               :disabled="saving" @click="emit('cancel')">
         <X :size="20" />
@@ -88,6 +89,10 @@ const save = () => {
         <label v-if="corrected"><input v-model="mode" name="action" type="radio" value="restore" /><span>恢复原稿</span></label>
       </div>
     </fieldset>
+    <details v-if="corrected && !restoring" class="report-editor__original">
+      <summary>查看 AI 原答</summary>
+      <ReportViewer :document="modelDocument" />
+    </details>
     <ReportViewer v-if="mode !== 'correct'" class="report-editor__preview"
                   :document="restoring ? modelDocument : modelValue" :review-status="sourceLabel" />
     <fieldset v-else class="report-editor__fields" :disabled="saving" @input="checkedText = false">
@@ -168,6 +173,18 @@ const save = () => {
   letter-spacing: 0;
 }
 
+.report-editor__topline small {
+  display: inline-block;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+.report-editor__original summary {
+  cursor: pointer;
+  font-size: 14px;
+  color: #385877;
+}
+.report-editor__original,
 .report-editor__preview,
 .report-editor__check {
   margin-bottom: 18px;

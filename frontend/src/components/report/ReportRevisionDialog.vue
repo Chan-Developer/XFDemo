@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import ReportEditor from '@/components/report/ReportEditor.vue'
+import { answerSource } from './review'
 
 const props = defineProps({
   record: {
@@ -51,6 +52,7 @@ onMounted(() => dialog.value.showModal())
           :model-value="effectiveDocument"
           :model-document="modelDocument"
           :base-revision-id="baseRevisionId"
+          :source="answerSource(record)"
           :saving="saving"
           :error="error"
           @save="emit('save', $event)"

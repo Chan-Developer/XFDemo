@@ -14,8 +14,7 @@ from PIL import Image
 
 from backend.common.images import decode_data_url
 from backend.config.paths import RUNTIME_ROOT
-from backend.modules.history.inspection_history import append_history, get_history_record
-from backend.modules.history.report_revision import report_revision_state
+from backend.modules.history.inspection_history import append_history, get_history_record, review_state
 from backend.modules.inspection.availability import ComponentError
 from backend.modules.inspection.pipeline import get_agent
 from backend.modules.inspection.utils import trim_output, strip_reasoning
@@ -156,7 +155,7 @@ def lookup(owner, key=None, *, preview=False):
             record = get_history_record(row["record"])
         except KeyError:
             return None  # 用户已删除历史，不从副本恢复。
-        result["history"] = {**record, **report_revision_state(record)}
+        result["history"] = {**record, **review_state(record)}
     elif preview and row["state"] in ("queued", "running"):
         try:
             result["image"] = _photo(row["id"]).read_text("ascii")
