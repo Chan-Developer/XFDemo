@@ -2,7 +2,7 @@
 import re
 from typing import NamedTuple
 
-from backend.modules.inspection.image_evidence import review_box, same_subject
+from backend.modules.inspection.image_evidence import review_box, same_subject, unique_owner
 
 
 DAMAGE = "供水设施可见部件明显破损"
@@ -71,7 +71,7 @@ RULES = {
                "指向手动|处于手动", "指向自动|处于自动", CABINET, "由值守人员核对控制模式和工况，按要求恢复自动启泵。", CABINET_SHOT),
     FAULT: Rule(("控制柜",), ("面板", "屏幕", "控制柜", "泵柜"), "读取当前故障报警文字。面板按钮、历史记录和单个灯色不算。",
                 "显示.{0,8}故障|提示.{0,8}故障", "显示正常|无故障", CABINET, "核对当前故障信息，安排维保排查。", CABINET_SHOT),
-    FLOOD: Rule(("地面通道",), ("地面", "泵房"), "只看地面成片积水或水淹，不将亮面反射算积水。", "积水|水淹", "干燥", ROOM,
+    FLOOD: Rule(("地面通道",), ("地面", "泵房"), "仅核实室内泵房的积水，写明连续水面边界或水淹部位。湿痕、青苔、阴影或反光不算。", "积水|水淹", "干燥", ROOM,
                 "查明积水来源并检查排水设施。", "拍全泵房地面及排水区域"),
     BLOCKED: Rule(("地面通道",), ("通道", "操作空间"), "检查泵房通道或操作空间是否被具体物品占堵。", "占用|堵塞|阻挡|堵住", "畅通|无遮挡", ROOM,
                   "清除占用物，保持操作和通行空间。", "拍全水泵周围的通行区域"),
@@ -84,7 +84,10 @@ INVENTORY = (
     "供水管道上的长柄蝶阀属于控制阀，框要包含手柄末端及相连管段。压力表的小旋塞不是主管控制阀；取压口仅指能明确看到的泵进出口测压安装位。"
     "仅看到消防泵电机、仪表或管道时禁止添加控制柜；只有看到带开关或面板的柜体才记控制柜。"
     "地面通道必须能看到可供行走的地面，画面边缘的一条窄缝不算。不要补全画面外或被遮挡部位。"
-    '只返回JSON，坐标为原图千分制整数：{"bbox_format":"norm1000","parts":[{"part":"部位","bbox":[100,200,300,400]}]}'
+    "先区分室内泵房与露天设备。设备露天且同一平台可见屋面女儿墙和远处建筑才选roof；"
+    "设备露天并与室外道路或绿地连续才选outdoor；窗外景物、光照、地面颜色均不够，不能确定选unknown。"
+    '只返回JSON，坐标为原图千分制整数：{"site":"roof|outdoor|pump_room|unknown",'
+    '"bbox_format":"norm1000","parts":[{"part":"部位","bbox":[100,200,300,400]}]}'
 )
 
 
@@ -106,11 +109,24 @@ def supply_regions(data):
 
 def matches_supply(label, positive, fact):
     text = fact["text"]
+    if label == FLOOD and positive and re.search("屋顶|屋面|露天|室外|青苔|苔藓|疑似|水渍|湿痕|反光|倒影不明", text):
+        return False
+    if label == DIAL and re.search("电压表|电流表|电气仪表|电表|电能表|安培表|伏特表", text):
+        return False
+    if label == BLOCKED:
+        # 先规范同义词，再统一检查否定与前后矛盾。
+        text = text.replace("通畅", "畅通")
+        text = re.sub(r"(?:无|未见)(?:(?:物品|杂物)占堵|遮挡)(?=[，,。；;]|$)", "畅通", text)
+        if re.search("不畅|未畅通|并非畅通|占堵|仍有阻碍", text):
+            return False
     reading = fact["kind"] == "reading" and fact["readable"]
     absent = fact["kind"] == "absence" and fact["coverage_complete"]
     if positive and label == DAMAGE and re.search("漆皮|掉漆|涂层|油漆|锈蚀", text) and not re.search("裂纹|破洞|断裂|破裂", text):
         return False
     if positive and label == RUST and re.search("吊架|支架|螺栓|污垢|轻微|少量|局部锈迹", text):
+        return False
+    if (positive and label == RUST and re.search("红褐|红色|红漆|掉漆|褐色|漆面", text)
+            and not re.search("起皮|剥落|起层|腐蚀坑|锈坑|锈层|锈片|穿孔|氧化层", text)):
         return False
     if (positive and label == RUST and re.search("多处|各处|多部位|多段|(?:管道|管路)[及和、]阀门", text)
             and not re.search("左|右|上部|下部|接缝|弯头|法兰", text)):
@@ -155,7 +171,8 @@ def matches_supply(label, positive, fact):
     remaining = re.sub(neg, "", text)
     normal = bool(rule.normal and re.search(rule.normal, text) and not re.search(rf"(?:不|未|并非)(?:{rule.normal})", text))
     if label == FAULT and "无故障" in text:
-        return not positive and not re.search("未见无故障|非正常", text)
+        return (not positive and not re.search("未见无故障|非正常", text)
+                and "故障" not in text.replace("无故障", ""))
     defect = bool(re.search(bad, remaining))
     if positive:
         return defect and not denied and not normal and not re.search("未|没有|无", text)
@@ -167,10 +184,19 @@ def grounded_supply(label, state, facts, regions):
     if not boxes:
         return []
     hits = [o for o in facts if any(same_subject(o["bbox"], b) for b in boxes)]
-    if label == VALVE:
-        hits = [o for o in hits if sum(same_subject(o["bbox"], b) for b in boxes) == 1]
-    # 一处有问题即可提示；排除异常则不能拿一只表或一个阀代替其余实例。
-    if state == "refuted" and label in {VALVE, SEAL, MARK, DIAL, MODE, FAULT, MISSING_GAUGE}:
-        if not all(any(same_subject(o["bbox"], b) for o in hits) for b in boxes):
+    if label == DAMAGE:
+        # 只有同一部件上的外观事实才能证明该部件破损；不能借相邻管道给柜体作证。
+        def aligned(fact):
+            parts = [part for part, pattern in (
+                ("控制柜", "柜体|柜门|面板|控制柜"), ("管道", "管道|管路|管壁|管身"),
+                ("水泵", "泵体|泵壳"), ("法兰", "法兰"), ("控制阀", "蝶阀|阀体|控制阀"))
+                     if re.search(pattern, fact["text"])]
+            return all(any(r["part"] == part and same_subject(fact["bbox"], r["bbox"])
+                           for r in regions) for part in parts)
+        hits = [o for o in hits if aligned(o)]
+    if label in {VALVE, SEAL, MARK, DIAL, MODE, FAULT, MISSING_GAUGE}:
+        linked = [(o, unique_owner(o["bbox"], boxes)) for o in hits]
+        hits = [o for o, idx in linked if idx is not None]
+        if state == "refuted" and len({idx for _, idx in linked if idx is not None}) != len(boxes):
             return []
     return hits

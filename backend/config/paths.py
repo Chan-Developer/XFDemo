@@ -44,7 +44,7 @@ REFERENCE_ROOT = RESOURCE_ROOT / "references"
 INTERNAL_REFERENCE_IMAGE = REFERENCE_ROOT / "内部合规.png"
 APPEARANCE_REFERENCE_IMAGE = REFERENCE_ROOT / "外观合规.jpg"
 
-DATASET_ROOT = Path(os.getenv("XF_DATASET_ROOT", "/data/clj/data/xfLLM")).resolve()
+DATASET_ROOT = Path(os.getenv("XF_DATASET_ROOT", str(PROJECT_ROOT / "data"))).resolve()
 ULTRA_STRICT_DIR = DATASET_ROOT / "training_data" / "20260630_hydrant_auto_visible_reasoning_v5_ultra_strict_cleaned"
 DATASET_FILES = {
     "train": ULTRA_STRICT_DIR / "train.jsonl",
@@ -53,7 +53,7 @@ DATASET_FILES = {
     "quarantine": ULTRA_STRICT_DIR / "quarantine_all_flagged.jsonl",
 }
 
-YOLO_OUTPUT_ROOT = Path(os.getenv("YOLO_OUTPUT_ROOT", "/data/clj/output/yolo/fire_hydrant_v3_20260707")).resolve()
+YOLO_OUTPUT_ROOT = Path(os.getenv("YOLO_OUTPUT_ROOT", str(MODEL_WEIGHT_DIR))).resolve()
 
 for path in [
     RUNTIME_ROOT,

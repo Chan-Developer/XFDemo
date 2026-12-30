@@ -34,7 +34,7 @@ def call_sglang_with_image(image_path):
     return response.choices[0].message.content
 
 # 测试运行
-img_path = "/data/xyc/fire_hydrant/indoor-fire-hydrant/normal/完好室内消火栓2/室内消火栓箱粘贴使用方法标识符合规范/IMG_20250412_113959.jpg"
+img_path = "resources/examples/example1.jpg"
 try:
     result = call_sglang_with_image(img_path)
     print("--- 模型回复 ---")

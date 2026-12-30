@@ -1,5 +1,11 @@
 from backend.modules.inspection.facility_checks import EXTENDED_LABELS, PIN
 
+CABINET_LABELS = [
+    "室内消火栓无箱体",
+    "室内消火栓箱锈蚀",
+    "室内消火栓箱门缺失",
+]
+
 INTERNAL_LABELS = [
     "室内消火栓手轮缺失",
     "室内消火栓栓口方向错误",
@@ -7,9 +13,7 @@ INTERNAL_LABELS = [
     "室内消火栓无消防水枪",
     "室内消火栓消防接口缺失",
     "消防软管卷盘供水管道折弯严重",
-    "室内消火栓无箱体",
-    "室内消火栓箱锈蚀",
-    "室内消火栓箱门缺失",
+    *CABINET_LABELS,
 ]
 
 APPEARANCE_LABELS = [
@@ -17,6 +21,7 @@ APPEARANCE_LABELS = [
     "室内消火栓箱门标识模糊",
     "室内消火栓箱体或箱门被物品遮挡",
     "室内消火栓箱操作说明缺失或不清晰",
+    *CABINET_LABELS,
 ]
 
 SUGGESTION_LABELS = [
@@ -30,7 +35,8 @@ OUTDOOR_BODY = "室外消火栓本体缺失或无法确认"
 OUTDOOR_ACCESS = "室外消火栓被遮挡或圈占"
 OUTDOOR_DAMAGE = "室外消火栓明显破损或锈蚀"
 OUTDOOR_MARK = "室外消火栓标识缺失或不可辨"
-OUTDOOR_HYDRANT_LABELS = [OUTDOOR_BODY, OUTDOOR_ACCESS, OUTDOOR_DAMAGE, OUTDOOR_MARK]
+OUTDOOR_BURIED = "室外消火栓被埋压"
+OUTDOOR_HYDRANT_LABELS = [OUTDOOR_BODY, OUTDOOR_ACCESS, OUTDOOR_DAMAGE, OUTDOOR_MARK, OUTDOOR_BURIED]
 
 FIRE_EXTINGUISHER_LABELS = [
     PIN,
@@ -45,7 +51,7 @@ FIRE_EXTINGUISHER_LABELS = [
 
 BRANCH_LABELS = {
     **EXTENDED_LABELS,
-    "indoor_hydrant": INTERNAL_LABELS + APPEARANCE_LABELS,
+    "indoor_hydrant": list(dict.fromkeys(INTERNAL_LABELS + APPEARANCE_LABELS)),
     "outdoor_hydrant": OUTDOOR_HYDRANT_LABELS,
     "fire_extinguisher": FIRE_EXTINGUISHER_LABELS,
 }

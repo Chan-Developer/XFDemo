@@ -2,15 +2,15 @@
 
 这份文档只保留项目管理需要的核心信息：当前部署、后端结构、Prompt 链路和后续维护建议。
 
-## 1. 当前部署
+## 1. 历史部署示意（示例地址，当前版本见 releases 目录）
 
 当前线上链路是：
 
 ```text
 浏览器
-  -> 阿里云 8.137.175.63:80
+  -> 阿里云 app.example.invalid:80
   -> xf-frontend Docker / nginx
-  -> /api 代理到 L40 http://100.84.194.18:5000
+  -> /api 代理到 L40 http://inference.example.invalid:5000
   -> L40 Flask 后端
   -> L40 微调大模型 http://127.0.0.1:9300/v1
   -> L40 本地 YOLO 组件检测
@@ -19,18 +19,18 @@
 L40 当前服务：
 
 ```text
-项目路径: /data/clj/Project/XFDemo
-前端: 100.84.194.18:3000
-后端: 100.84.194.18:5000
-模型: 100.84.194.18:9300
+项目路径: <project-root>
+前端: inference.example.invalid:3000
+后端: inference.example.invalid:5000
+模型: inference.example.invalid:9300
 本机访问: http://127.0.0.1:13000
 ```
 
 阿里云当前服务：
 
 ```text
-项目路径: /root/workspace/XFDeploy
-公网入口: http://8.137.175.63/
+项目路径: <deploy-dir>
+公网入口: http://app.example.invalid/
 运行容器: xf-frontend
 停止容器: xf-backend
 ```
@@ -140,7 +140,7 @@ backend/yolo_detector.py
 当前权重：
 
 ```text
-/data/clj/output/yolo/fire_hydrant_v3_20260707/fire_hydrant_v3.pt
+artifacts/models/weights/fire_hydrant_v3.pt
 ```
 
 作用：辅助排除“组件缺失”类误报，不能直接作为最终结论。
@@ -191,7 +191,7 @@ backend/inspection_modules/output_formatter.py
 检查 L40：
 
 ```bash
-cd /data/clj/Project/XFDemo
+cd "$XF_PROJECT_ROOT"
 ss -lntp | egrep ':3000|:5000|:9300'
 curl -s http://127.0.0.1:5000/health
 ```
@@ -199,7 +199,7 @@ curl -s http://127.0.0.1:5000/health
 检查阿里云：
 
 ```bash
-cd /root/workspace/XFDeploy
+cd <deploy-dir>
 docker compose ps
 docker exec xf-frontend sh -c 'grep -n "proxy_pass" /etc/nginx/conf.d/default.conf'
 curl -s http://127.0.0.1/api/health

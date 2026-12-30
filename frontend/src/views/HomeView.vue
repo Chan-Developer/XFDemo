@@ -1,16 +1,17 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { canViewDataset } from '@/stores/auth'
 import { Activity, ArrowRight, BookOpenCheck, Database, History, ScanSearch, ShieldCheck } from 'lucide-vue-next'
 import { checkHealth } from '@/api'
 
 const systemStatus = ref('checking')
 
-const workspaceLinks = [
+const workspaceLinks = computed(() => [
   { path: '/inspect', title: '智能检测', desc: '上传巡检图片，完成设施状态识别与异常分析。', icon: ScanSearch, action: '开始检测' },
   { path: '/history', title: '检测历史', desc: '追踪检测结论、证据标记与人工确认记录。', icon: History, action: '查看记录' },
-  { path: '/dataset', title: '数据集', desc: '浏览清洗后的图片、标签、划分统计和提示词版本。', icon: Database, action: '进入数据集' },
+  ...(canViewDataset.value ? [{ path: '/dataset', title: '数据集', desc: '设施、组件、异常样本与实验指标。', icon: Database, action: '进入数据集' }] : []),
   { path: '/regulations', title: '法规库', desc: '检索消防法规条款与当前系统收录的规范资料。', icon: BookOpenCheck, action: '检索法规' }
-]
+])
 
 const statusText = {
   online: '服务运行正常',

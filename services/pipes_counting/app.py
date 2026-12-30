@@ -17,7 +17,7 @@ from ultralytics import YOLO
 WEIGHTS_PATH = Path(
     os.getenv(
         "PIPES_MODEL_PATH",
-        "/data/clj/output/yolo/pipes_counting/final_weights.pt",
+        "artifacts/models/weights/pipes.pt",
     )
 ).resolve()
 DEVICE = os.getenv("PIPES_DEVICE", "cpu")

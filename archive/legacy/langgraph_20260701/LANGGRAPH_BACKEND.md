@@ -30,7 +30,7 @@ extra_body={"enable_thinking": True}
 ## 本地启动
 
 ```bash
-cd /data/clj/Project/XFDemo
+cd "$XF_PROJECT_ROOT"
 python3 -m pip install -r requirements-langgraph-backend.txt
 python3 langgraph_backend.py
 ```

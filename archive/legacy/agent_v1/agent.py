@@ -18,7 +18,7 @@ VLLM_API_KEY = os.getenv("VLLM_API_KEY", "EMPTY")
 
 # 3. 模型名称 (必须与 vLLM 启动时加载的名称完全一致)
 # 你可以用 curl http://<vllm-host>:<port>/v1/models 查看
-MODEL_NAME = os.getenv("MODEL_NAME", "/data/clj/Model/Qwen3-VL-32B-Instruct")
+MODEL_NAME = os.getenv("MODEL_NAME", "models/Qwen3-VL-32B-Instruct")
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.1"))
 TOP_P = float(os.getenv("TOP_P", "0.8"))
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "768"))

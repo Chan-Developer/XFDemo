@@ -11,6 +11,7 @@ VERDICT_LABELS = {
     "suspected": "疑似隐患",
     "partial": "部分可核验",
     "screened": "未发现明显隐患",
+    "body_screened": "器身未见明显异常",
     "qualified": "合格",
     "unqualified": "不合格",
     "unknown": "无法判断",
@@ -130,6 +131,8 @@ def default_review_note(
     original: dict[str, Any],
     revised: dict[str, Any],
     changed_fields: list[str],
+    *,
+    first: bool = True,
 ) -> str:
     original_doc = normalize_report_document(original)
     revised_doc = normalize_report_document(revised)
@@ -138,8 +141,9 @@ def default_review_note(
 
     sentences: list[str] = []
     if "verdict" in changed_fields:
+        source = "原模型" if first else "上一版"
         sentences.append(
-            f"原模型结论为{VERDICT_LABELS[original_doc['verdict']]}，"
+            f"{source}结论为{VERDICT_LABELS[original_doc['verdict']]}，"
             f"人工复核后修正为{VERDICT_LABELS[revised_doc['verdict']]}"
         )
     other_fields = [

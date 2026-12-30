@@ -1,8 +1,9 @@
 import queue
 import threading
 
-from flask import Blueprint, Response, jsonify, request, stream_with_context
+from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 
+from backend.modules.inspection import jobs
 from backend.modules.inspection.availability import ComponentError
 from backend.modules.inspection.pipeline import get_agent, inspection_heartbeat
 from backend.modules.inspection.utils import ndjson, strip_reasoning, trim_output
@@ -16,6 +17,37 @@ def component_status():
     response = jsonify(inspection_heartbeat())
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@inspection_bp.post("/inspection/tasks")
+def start_task():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="请上传图片"), 400
+    try:
+        key = jobs.submit(g.current_user["id"], data)
+        return jsonify(id=key), 202
+    except jobs.QueueFull as exc:
+        return jsonify(error=str(exc)), 429
+    except BlockingIOError as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@inspection_bp.get("/inspection/tasks/current")
+@inspection_bp.get("/inspection/tasks/<key>")
+def inspection_task(key=None):
+    task = jobs.lookup(g.current_user["id"], key, preview=request.args.get("preview") == "1")
+    response = jsonify(task=task)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response, 404 if key and not task else 200
+
+
+@inspection_bp.delete("/inspection/tasks/<key>")
+def dismiss_task(key):
+    jobs.dismiss(g.current_user["id"], key)
+    return "", 204
 
 
 @inspection_bp.post("/chat")

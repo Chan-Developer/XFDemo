@@ -1,4 +1,4 @@
-import { reactive, readonly } from 'vue'
+import { computed, reactive, readonly } from 'vue'
 import {
   fetchCurrentUser,
   loginAccount,
@@ -71,4 +71,5 @@ const logout = async () => {
 }
 
 export const authState = readonly(state)
+export const canViewDataset = computed(() => state.user?.role === 'admin')
 export const authActions = { initialize, login, register, logout, setUser }

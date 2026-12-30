@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { authActions, authState } from '@/stores/auth'
+import { authActions, authState, canViewDataset } from '@/stores/auth'
 
 const routes = [
   {
@@ -30,8 +30,16 @@ const routes = [
     component: () => import('@/views/PipesCountingView.vue')
   },
   {
+    path: '/dataset/legacy',
+    name: 'LegacyDataset',
+    meta: { datasetAdmin: true },
+    props: { legacy: true },
+    component: () => import('@/views/DatasetView.vue')
+  },
+  {
     path: '/dataset',
     name: 'Dataset',
+    meta: { datasetAdmin: true },
     component: () => import('@/views/DatasetView.vue')
   },
   {
@@ -75,6 +83,9 @@ router.beforeEach(async (to) => {
 
   if (!to.meta.public && !authState.user) {
     return { name: 'Login', query: { redirect: to.fullPath } }
+  }
+  if (to.meta.datasetAdmin && !canViewDataset.value) {
+    return { name: 'Home', replace: true }
   }
   if (to.meta.authLayout && authState.user) {
     return { name: 'Home' }

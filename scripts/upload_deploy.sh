@@ -7,8 +7,8 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 IMAGE_DIR="${IMAGE_DIR:-${PROJECT_DIR}/output/deploy/images}"
 DEPLOY_DIR="${DEPLOY_DIR:-${PROJECT_DIR}/deploy}"
 
-REMOTE_HOST="${REMOTE_HOST:-root@100.91.118.106}"
-REMOTE_DIR="${REMOTE_DIR:-/root/workspace/XFDeploy}"
+REMOTE_HOST="${REMOTE_HOST:?Set REMOTE_HOST}"
+REMOTE_DIR="${REMOTE_DIR:?Set REMOTE_DIR}"
 
 BACKEND_TAR="${IMAGE_DIR}/xf-backend-latest.tar"
 FRONTEND_TAR="${IMAGE_DIR}/xf-frontend-latest.tar"

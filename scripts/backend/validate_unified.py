@@ -101,7 +101,7 @@ def validate_public(base_url):
 def main():
     if os.getenv('VALIDATION_PUBLIC_URL'):
         return validate_public(os.environ['VALIDATION_PUBLIC_URL'])
-    root = Path('/data/clj/data/xfLLM/training_data/20261105_fire_facility_v2_clean/components_yolo')
+    root = Path(os.environ['XF_COMPONENT_DATASET_ROOT'])
     output = Path(os.environ['VALIDATION_OUTPUT'])
     output.parent.mkdir(parents=True, exist_ok=True)
     agent = InspectionAgent(get_settings())

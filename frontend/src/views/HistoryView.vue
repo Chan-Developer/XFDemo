@@ -1,31 +1,25 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
-import { ChevronDown, ClipboardCheck, FileText, History, Pencil, Workflow } from 'lucide-vue-next'
+import { fetchInspectionTask } from '@/api'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ImageOff, RotateCcw, Trash2, ChevronDown, ClipboardCheck, FileText, History, Workflow, X } from 'lucide-vue-next'
 import {
   clearInspectionHistory,
-  createInspectionRevision,
   deleteInspectionHistory,
   fetchInspectionHistory
 } from '@/api'
 import ReportViewer from '@/components/report/ReportViewer.vue'
 import { verdictLabels } from '@/components/report/verdict'
+import { reviewKind, reviewLabel, reviewLabels, useReportReview } from '@/components/report/review'
 import ReportRevisionDialog from '@/components/report/ReportRevisionDialog.vue'
 import RevisionTimeline from '@/components/report/RevisionTimeline.vue'
+import ComponentLegend from '@/components/history/ComponentLegend.vue'
+import ComponentOverlay from '@/components/history/ComponentOverlay.vue'
+import ReviewBadge from '@/components/history/ReviewBadge.vue'
 
 const ui = {
-  title: '\u68c0\u6d4b\u5386\u53f2',
-  subtitle: '\u67e5\u770b\u5df2\u7ecf\u68c0\u6d4b\u8fc7\u7684\u6d88\u9632\u6813\u56fe\u7247\u3001\u7ed3\u8bba\u548c\u5b8c\u6574\u62a5\u544a\u3002',
-  total: '\u5171',
-  rows: '\u6761\u8bb0\u5f55',
-  page: '\u9875',
-  all: '\u5168\u90e8',
-  verdict: '\u68c0\u6d4b\u7ed3\u8bba',
-  keyword: '\u5173\u952e\u8bcd',
-  keywordPlaceholder: '\u641c\u7d22 ID\u3001\u56fe\u7247\u540d\u3001\u6807\u7b7e\u6216\u62a5\u544a\u5185\u5bb9',
-  reset: '\u91cd\u7f6e',
+  image: '检测图片',
   clearAll: '\u6e05\u7a7a\u5386\u53f2',
   clearConfirm: '\u786e\u5b9a\u6e05\u7a7a\u6240\u6709\u68c0\u6d4b\u5386\u53f2\u5417\uff1f',
-  clearing: '\u6e05\u7a7a\u4e2d...',
   yoloPreview: '\u7ec4\u4ef6\u6807\u8bb0',
   loading: '\u6b63\u5728\u8bfb\u53d6\u68c0\u6d4b\u5386\u53f2...',
   empty: '\u6682\u65e0\u68c0\u6d4b\u5386\u53f2\uff0c\u5b8c\u6210\u4e00\u6b21\u667a\u80fd\u68c0\u6d4b\u540e\u4f1a\u81ea\u52a8\u51fa\u73b0\u5728\u8fd9\u91cc\u3002',
@@ -37,22 +31,18 @@ const ui = {
   noLabels: '\u65e0\u9690\u60a3\u6807\u7b7e',
   report: '\u5b8c\u6574\u62a5\u544a',
   query: '\u68c0\u6d4b\u4efb\u52a1',
-  image: '\u68c0\u6d4b\u56fe\u7247',
   createdAt: '\u68c0\u6d4b\u65f6\u95f4',
   firstPage: '\u9996\u9875',
   previous: '\u4e0a\u4e00\u9875',
   next: '\u4e0b\u4e00\u9875',
   lastPage: '\u672b\u9875',
-  delete: '\u5220\u9664',
   deleteConfirm: '\u786e\u5b9a\u5220\u9664\u8fd9\u6761\u68c0\u6d4b\u5386\u53f2\u5417\uff1f',
-  deleting: '\u5220\u9664\u4e2d...',
   traceTitle: '\u5904\u7406\u8bb0\u5f55',
   traceEmpty: '\u6682\u65e0\u5904\u7406\u8bb0\u5f55',
-  reportHint: '\u7ed3\u8bba\u4e0e\u5b8c\u6574\u8bf4\u660e'
 }
-const filters = ref({ verdict: '', q: '' })
+const filters = ref({ verdict: '', review_status: '', q: '' })
 const page = ref(1)
-const pageSize = ref(12)
+const pageSize = ref(0)
 const payload = ref({ records: [], total: 0, page: 1, pages: 1 })
 const loading = ref(false)
 const error = ref('')
@@ -60,36 +50,34 @@ const selectedImage = ref(null)
 const deletingId = ref('')
 const clearingAll = ref(false)
 const failedImages = ref(new Set())
-const revisionRecord = ref(null)
-const revisionSaving = ref(false)
-const revisionError = ref('')
-const revisionMessage = ref('')
-
-const visiblePages = computed(() => {
-  const pages = payload.value.pages || 1
-  const current = page.value
-  const start = Math.max(1, current - 2)
-  const end = Math.min(pages, current + 2)
-  return Array.from({ length: end - start + 1 }, (_, index) => start + index)
-})
 
 const loadHistory = async () => {
+  const ticket = ++requestId
   loading.value = true
   error.value = ''
   try {
-    payload.value = await fetchInspectionHistory({
+    const result = await fetchInspectionHistory({
       ...filters.value,
       page: page.value,
       page_size: pageSize.value
     })
+    if (ticket !== requestId) return
+    if (page.value > (result.pages || 1)) {
+      page.value = result.pages || 1
+      return
+    }
+    payload.value = result
+    if (activeId.value && !result.records.some(item => item.id === activeId.value)) activeId.value = ''
   } catch (err) {
-    error.value = err.message || 'load history failed'
+    if (ticket === requestId) error.value = err.message || 'load history failed'
   } finally {
-    loading.value = false
+    if (ticket === requestId) loading.value = false
   }
 }
 
 const setPage = (target) => {
+  activeId.value = ''
+  revisionMessage.value = ''
   const pages = payload.value.pages || 1
   page.value = Math.max(1, Math.min(pages, target))
 }
@@ -97,14 +85,23 @@ const setPage = (target) => {
 const goPage = (direction) => setPage(page.value + direction)
 
 const resetFilters = () => {
-  filters.value = { verdict: '', q: '' }
+  filters.value = { verdict: '', review_status: '', q: '' }
   page.value = 1
 }
 
-const labelsOf = (record) => record.labels?.length ? record.labels : [ui.noLabels]
+const labelsOf = (record) => {
+  const labels = [...(record.labels || []), ...(record.suspectedLabels || []).map(label => '疑似：' + label)]
+  return labels.length ? labels : [record.verdict === verdictLabels.suspected ? '疑似线索见报告' : ui.noLabels]
+}
 const traceStagesOf = (record) => record.trace?.stages || []
 const traceIssuesOf = (record) => record.trace?.summary?.issues || []
-const formatDuration = (value) => `${Number(value || 0)}ms`
+const formatDuration = (value) => value == null ? '未记录' :
+  (value >= 1000 ? `${(value / 1000).toFixed(1)} 秒` : `${value} ms`)
+const totalDurationOf = (record) => {
+  const durations = traceStagesOf(record).map(s => s.durationMs).filter(Number.isFinite)
+  return formatDuration(record.trace?.summary?.totalDurationMs ??
+    (durations.length ? durations.reduce((sum, n) => sum + n, 0) : null))
+}
 const stageStatusText = (stage) => {
   if (stage?.superseded) return '\u672a\u91c7\u7eb3'
   if (stage?.status === 'warn') return '\u63d0\u9192'
@@ -113,6 +110,7 @@ const stageStatusText = (stage) => {
   return '\u6b63\u5e38'
 }
 const stageTitleOf = (stage) => {
+  if (stage.name === 'image_type_review') return '设施类型确认'
   const name = String(stage?.name || '').toLowerCase()
   const signal = `${name} ${String(stage?.title || '').toLowerCase()}`
   if (name === 'qwen_first') return 'A \u00b7 \u57fa\u7840\u5206\u6790'
@@ -132,7 +130,10 @@ const issueTitleOf = (issue) => {
   return '\u9636\u6bb5\u7ed3\u679c\u5df2\u8c03\u6574'
 }
 const traceIssueTextOf = (record) => traceIssuesOf(record).map(issueTitleOf).join('、')
-const stageMainText = (stage) => {
+const stageMainText = (stage, record) => {
+  if (stage.name === 'image_type_review') {
+    return record.identityNote?.reason || (stage.inspectionType === 'unknown' ? '未确认设施类型' : '已确认设施类型')
+  }
   if (stage.name === 'qwen_first') {
     const output = stage.output || {}
     return `${output.verdict || '\u672a\u89e3\u6790\u7ed3\u8bba'} / ${(output.labels || []).join('\uff1b') || '\u65e0\u6807\u7b7e'}`
@@ -144,15 +145,19 @@ const stageMainText = (stage) => {
   const output = stage.output || {}
   return `${output.verdict || '\u672a\u89e3\u6790\u7ed3\u8bba'} / ${(output.labels || []).join('\uff1b') || '\u65e0\u6807\u7b7e'}`
 }
-const previewUrlOf = (record) => record?.previewImageUrl || record?.imageUrl || ""
+const previewUrlOf = (record) => {
+  const thumb = record?.previewImageUrl
+  return thumb && !failedImages.value.has(thumb) ? thumb : record?.imageUrl || ''
+}
+const fullUrlOf = (record) => record.imageUrl && !failedImages.value.has(record.imageUrl)
+  ? record.imageUrl : previewUrlOf(record)
 
 const yoloBoxesOf = (record) => {
   const width = Number(record?.yolo?.imageWidth || 0)
   const height = Number(record?.yolo?.imageHeight || 0)
-  if (!width || !height) return []
   return (record?.yolo?.detections || []).map((item, index) => {
     let coords = Array.isArray(item?.bboxNorm) ? item.bboxNorm : []
-    if (coords.length !== 4 && Array.isArray(item?.bbox) && item.bbox.length === 4) {
+    if (coords.length !== 4 && width > 0 && height > 0 && Array.isArray(item?.bbox) && item.bbox.length === 4) {
       coords = [
         Number(item.bbox[0]) / width,
         Number(item.bbox[1]) / height,
@@ -161,42 +166,38 @@ const yoloBoxesOf = (record) => {
       ]
     }
     if (coords.length !== 4) return null
-    const [x1, y1, x2, y2] = coords.map((value) => Math.max(0, Math.min(1, Number(value) || 0)))
+    if (!coords.every(value => value != null && Number.isFinite(Number(value)))) return null
+    const [x1, y1, x2, y2] = coords.map((value) => Math.max(0, Math.min(1, Number(value))))
     if (x2 <= x1 || y2 <= y1) return null
-    const confidence = Number(item?.confidence || 0)
-    const label = item?.label || item?.className || ui.yoloPreview
+    const raw = item?.confidence
+    const confidence = typeof raw === 'string' && raw.trim() ? Number(raw) : raw
+    const label = item?.className || item?.label || item?.component || ui.yoloPreview
     return {
       id: `${record?.id || 'record'}-${index}`,
       index: index + 1,
       label,
-      confidence,
-      legend: `${index + 1}. ${label}${confidence ? ` ${Math.round(confidence * 100)}%` : ''}`,
-      left: `${x1 * 100}%`,
-      top: `${y1 * 100}%`,
-      width: `${(x2 - x1) * 100}%`,
-      height: `${(y2 - y1) * 100}%`
+      score: Number.isFinite(confidence) && confidence >= 0 && confidence <= 1
+        ? `${(confidence * 100).toFixed(1)}%` : '未记录',
+      coords: [x1, y1, x2, y2],
+      style: {
+        left: `${x1 * 100}%`, top: `${y1 * 100}%`,
+        width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%`
+      }
     }
   }).filter(Boolean)
 }
 
-const hasYoloBoxes = (record) => yoloBoxesOf(record).length > 0
-const yoloLegendOf = (record) => yoloBoxesOf(record).map((box) => box.legend)
-
+const cards = computed(() => (payload.value.records || []).map(record => ({
+  record, boxes: yoloBoxesOf(record)
+})))
 const imageStyleOf = (record) => {
   const width = Number(record?.yolo?.imageWidth || 0)
   const height = Number(record?.yolo?.imageHeight || 0)
   if (width > 0 && height > 0) {
-    return { aspectRatio: `${width} / ${height}` }
+    return { aspectRatio: `${width} / ${height}`, '--image-ratio': width / height }
   }
   return {}
 }
-
-const boxStyleOf = (box) => ({
-  left: box.left,
-  top: box.top,
-  width: box.width,
-  height: box.height
-})
 
 const openImage = (record) => {
   if (previewUrlOf(record)) selectedImage.value = record
@@ -214,55 +215,34 @@ const canShowImage = (record) => {
 
 const reportRevisionCount = (record) => Number(record?.reportRevisionSummary?.count || 0)
 const hasReportCorrection = (record) => Boolean(record?.reportRevisionSummary?.hasCorrection)
+const modelVerdictOf = record => record.modelVerdict || verdictLabels[record.modelReportDocument?.verdict]
+const reportSource = record => ({
+  pending: '模型原稿',
+  confirmed: '模型原稿 · 人工已确认',
+  edited: '修订稿 · 与原判一致',
+  rejudged: '人工改判稿',
+  restored: '模型原稿 · 已恢复'
+})[reviewKind(record.reportRevisionSummary)]
+const findingsChanged = (record) => record.reportRevisionSummary?.findingsChanged ?? hasReportCorrection(record)
 const latestReportRevision = (record) => record?.reportRevisionSummary?.latest || null
 const reportRevisionsOf = (record) => record?.reportRevisions || []
-const reviewNoteOf = (record) => record?.reviewNote || ''
+const reviewNoteOf = (record) => latestReportRevision(record)?.reviewNote || ''
 
-const openRevisionDialog = (record) => {
-  if (!record?.id || !record?.effectiveReportDocument) return
-  revisionRecord.value = record
-  revisionError.value = ''
-  revisionMessage.value = ''
-}
-
-const closeRevisionDialog = () => {
-  if (revisionSaving.value) return
-  revisionRecord.value = null
-  revisionError.value = ''
-}
-
-const saveReportRevision = async (revisionPayload) => {
-  if (!revisionRecord.value?.id) return
-  revisionSaving.value = true
-  revisionError.value = ''
-  try {
-    const recordId = revisionRecord.value.id
-    const saved = await createInspectionRevision(recordId, revisionPayload)
-    const index = payload.value.records.findIndex((record) => record.id === recordId)
-    if (index >= 0) {
-      const current = payload.value.records[index]
-      payload.value.records[index] = {
-        ...current,
-        ...saved,
-        verdict: verdictLabels[saved.effectiveReportDocument?.verdict] || ui.unknown,
-        labels: saved.reportRevisionSummary?.hasCorrection ? [] : current.labels
-      }
-    }
-    revisionMessage.value = `记录 ${recordId} 的人工修订已保存`
-    revisionRecord.value = null
-  } catch (err) {
-    revisionError.value = err.message || '保存人工修订失败'
-  } finally {
-    revisionSaving.value = false
-  }
-}
-
+const {
+  revisionRecord, revisionSaving, revisionError, revisionMessage, openReview, closeReview, saveReportRevision
+} = useReportReview((id, state) => {
+  const current = payload.value.records.find(record => record.id === id)
+  if (current) Object.assign(current, state)
+  // 修订后可能不再符合筛选条件，重新取本页的总数、标签和当前页码。
+  loadHistory()
+})
 const deleteRecord = async (record) => {
   if (!record?.id || !window.confirm(ui.deleteConfirm)) return
   deletingId.value = record.id
   error.value = ''
   try {
     await deleteInspectionHistory(record.id)
+    activeId.value = ''
     if (payload.value.records.length === 1 && page.value > 1) {
       page.value -= 1
     } else {
@@ -283,6 +263,7 @@ const clearAllHistory = async () => {
   try {
     await clearInspectionHistory()
     selectedImage.value = null
+    activeId.value = ''
     page.value = 1
     payload.value = { records: [], total: 0, page: 1, pages: 1 }
     failedImages.value = new Set()
@@ -295,93 +276,183 @@ const clearAllHistory = async () => {
 }
 
 
-watch(filters, () => {
-  page.value = 1
-  loadHistory()
-}, { deep: true })
+const grid = ref(null)
+const activeId = ref('')
+const active = computed(() => cards.value.find(({ record }) => record.id === activeId.value))
+// 详情和放大预览共用显示状态。相同名称的不同实例以框 ID 区分，不改检测数据。
+const showAll = ref(false)
+const selectedBox = ref('')
+const overlayBoxes = computed(() => {
+  const boxes = active.value?.boxes || []
+  if (selectedBox.value) return boxes.filter(box => box.id === selectedBox.value)
+  return showAll.value ? boxes : []
+})
+function toggleBoxes(show) {
+  selectedBox.value = ''
+  showAll.value = show
+}
+function selectBox(id) {
+  selectedBox.value = selectedBox.value === id ? '' : id
+}
+watch(activeId, () => {
+  toggleBoxes(false)
+  closeImage()
+})
+const columns = ref(1)
+const rows = ref(1)
+let observer
+let touchOrigin
+let requestId = 0
 
-watch(page, loadHistory)
-onMounted(loadHistory)
+// 以实际剩余高度分页，旋转或缩放后保留当前记录所在页。
+function resizePage([{ contentRect: { width, height } }]) {
+  if (!width || !height) return
+  const offset = (page.value - 1) * pageSize.value + Math.max(0, cards.value.indexOf(active.value))
+  columns.value = width >= 940 ? 3 : width >= 610 ? 2 : 1
+  rows.value = height >= 760 ? 3 : height >= 464 ? 2 : 1
+  pageSize.value = rows.value * columns.value
+  page.value = Math.floor(offset / pageSize.value) + 1
+}
+
+function onKey(event) {
+  if (revisionRecord.value) return
+  if (event.key === 'Escape') {
+    if (selectedImage.value) closeImage()
+    else activeId.value = ''
+    return
+  }
+  if (selectedImage.value || activeId.value || loading.value || event.altKey || event.metaKey ||
+      event.ctrlKey || event.target.closest('input, select, textarea, [contenteditable]')) return
+  if (event.key === 'ArrowLeft') goPage(-1)
+  if (event.key === 'ArrowRight') goPage(1)
+}
+
+function startSwipe(event) {
+  touchOrigin = event.touches.length === 1 ? event.touches[0] : null
+}
+function endSwipe(event) {
+  if (!touchOrigin || loading.value || event.touches.length) return
+  const dx = event.changedTouches[0].clientX - touchOrigin.clientX
+  const dy = event.changedTouches[0].clientY - touchOrigin.clientY
+  if (Math.abs(dx) > 64 && Math.abs(dx) > 2 * Math.abs(dy)) goPage(dx < 0 ? 1 : -1)
+  touchOrigin = null
+}
+
+function badgeStyle(record) {
+  if ([ui.compliant, verdictLabels.screened].includes(record.verdict)) return 'history-badge--ok'
+  if (record.verdict === ui.nonCompliant) return 'history-badge--bad'
+  return record.verdict === verdictLabels.suspected ? 'history-badge--suspected' : ''
+}
+
+watch(filters, () => {
+  activeId.value = ''
+  revisionMessage.value = ''
+  page.value = 1
+}, { deep: true })
+watch([page, pageSize, () => filters.value.q, () => filters.value.verdict, () => filters.value.review_status], () => {
+  if (pageSize.value) loadHistory()
+})
+const taskLabel = ref('')
+let taskTimer
+let watching = true
+async function showCurrentTask() {
+  try {
+    const { task } = await fetchInspectionTask()
+    if (!watching) return
+    if (task && ['running', 'queued'].includes(task.status)) {
+      taskLabel.value = task.status === 'queued' ? '排队中' : '检测中'
+      taskTimer = setTimeout(showCurrentTask, 3500)
+      return
+    }
+    if (taskLabel.value && task?.status === 'done') loadHistory()
+    taskLabel.value = task?.status === 'failed' ? '检测失败' : ''
+  } catch {
+    if (watching && taskLabel.value) taskTimer = setTimeout(showCurrentTask, 5000)
+  }
+}
+onMounted(() => {
+  showCurrentTask()
+  observer = new ResizeObserver(resizePage)
+  observer.observe(grid.value)
+  window.addEventListener('keydown', onKey)
+})
+onUnmounted(() => {
+  watching = false
+  clearTimeout(taskTimer)
+  observer.disconnect()
+  window.removeEventListener('keydown', onKey)
+  requestId++
+})
 </script>
 
 <template>
-  <div class="history-page">
-    <div class="history-page__container container">
-      <header class="history-hero">
-        <div>
-          <span class="history-hero__eyebrow">History</span>
-          <h1>{{ ui.title }}</h1>
-          <p>{{ ui.subtitle }}</p>
-        </div>
-        <div class="history-hero__stat">
-          <strong>{{ payload.total }}</strong>
-          <span>{{ ui.rows }}</span>
-        </div>
-      </header>
-
-      <section class="history-panel">
-        <div class="history-toolbar">
-          <label>
-            <span>{{ ui.verdict }}</span>
-            <select v-model="filters.verdict">
-              <option value="">{{ ui.all }}</option>
-              <option v-for="label in verdictLabels" :key="label" :value="label">{{ label }}</option>
-            </select>
-          </label>
-          <label class="history-toolbar__search">
-            <span>{{ ui.keyword }}</span>
-            <input v-model.trim="filters.q" type="search" :placeholder="ui.keywordPlaceholder" />
-          </label>
-          <button class="history-button" type="button" @click="resetFilters">{{ ui.reset }}</button>
-          <button class="history-button history-button--danger" type="button" :disabled="!payload.total || clearingAll" @click="clearAllHistory">{{ clearingAll ? ui.clearing : ui.clearAll }}</button>
-        </div>
-
-        <div class="history-status">
-          <span v-if="loading">{{ ui.loading }}</span>
-          <span v-else-if="error">{{ error }}</span>
-          <span v-else-if="revisionMessage" class="history-status__success">{{ revisionMessage }}</span>
-          <span v-else>{{ ui.total }} {{ payload.total }} {{ ui.rows }} / {{ payload.page }} / {{ payload.pages || 1 }} {{ ui.page }}</span>
-        </div>
-
-        <div v-if="!loading && payload.records.length === 0" class="history-empty">{{ ui.empty }}</div>
-
-        <div class="history-grid">
-          <article v-for="record in payload.records" :key="record.id" class="history-card">
-            <button class="history-card__image" type="button" :style="imageStyleOf(record)" :disabled="!previewUrlOf(record)" @click="openImage(record)">
-              <img
-                v-if="canShowImage(record)"
-                :src="previewUrlOf(record)"
-                :alt="record.id"
-                loading="lazy"
-                @error="markImageFailed(previewUrlOf(record))"
-              />
-              <span v-else>{{ ui.image }}</span>
-              <div v-if="hasYoloBoxes(record)" class="history-yolo-overlay">
-                <div v-for="box in yoloBoxesOf(record)" :key="box.id" class="history-yolo-box" :style="boxStyleOf(box)">
-                  <span>{{ box.index }}</span>
-                </div>
-              </div>
-            </button>
+  <div class="history-page container">
+    <header class="history-toolbar">
+      <h1>检测历史 <RouterLink v-if="taskLabel" class="current-task" to="/inspect">{{ taskLabel }}</RouterLink><small v-else>{{ payload.total }} 条</small></h1>
+      <select v-model="filters.verdict" aria-label="检测结论">
+        <option value="">全部结论</option>
+        <option v-for="label in verdictLabels" :key="label" :value="label">{{ label }}</option>
+      </select>
+      <select v-model="filters.review_status" aria-label="复核状态">
+        <option value="">全部复核状态</option>
+        <option v-for="(label, key) in reviewLabels" :key="key" :value="key">{{ label }}</option>
+      </select>
+      <input v-model.trim="filters.q" aria-label="搜索历史" type="search" placeholder="搜索 ID、图片、标签或报告" />
+      <button type="button" class="tool" title="重置筛选" aria-label="重置筛选" @click="resetFilters"><RotateCcw :size="16"/></button>
+      <button type="button" class="tool danger" :title="ui.clearAll" :aria-label="ui.clearAll"
+              :disabled="!payload.total || clearingAll || loading" @click="clearAllHistory"><Trash2 :size="16"/></button>
+    </header>
+    <div class="sheet">
+      <div ref="grid" class="history-grid" :inert="!!active || loading" :aria-busy="loading"
+           :style="{ '--cols':columns, '--rows':rows }" @touchstart.passive="startSwipe" @touchend.passive="endSwipe">
+        <button v-for="{ record, boxes } in cards" :key="record.id" class="ticket"
+                :aria-label="['查看记录 ' + record.id, record.scope, record.verdict, reviewLabel(record.reportRevisionSummary)].join('，')"
+                @click="revisionMessage=''; activeId=record.id">
+          <span class="thumb">
+            <span v-if="canShowImage(record)" class="fit" :style="imageStyleOf(record)">
+              <img :src="previewUrlOf(record)" alt="" decoding="async" @error="markImageFailed(previewUrlOf(record))" />
+            </span>
+            <ImageOff v-else :size="28"/>
+          </span>
+          <span class="row-info">
+            <strong>{{ record.scope || '设施类型待确认' }}</strong>
+            <span class="history-badge" :class="badgeStyle(record)">{{ record.verdict || ui.unknown }}</span>
+          </span>
+          <span class="row-info meta">
+            <ReviewBadge :summary="record.reportRevisionSummary" />
+            <time :title="record.createdText">{{ record.createdText }}</time>
+            <span class="marker-count">{{ boxes.length }} 个标记</span>
+            <ChevronRight :size="15" />
+          </span>
+        </button>
+      </div>
+      <div v-if="error || loading || !cards.length" role="status" class="history-status">
+        {{ error || (loading ? ui.loading : (filters.review_status || filters.q || filters.verdict) ? '没有符合筛选条件的记录' : ui.empty) }}
+        <button v-if="error" type="button" @click="loadHistory">重试</button>
+      </div>
+      <article v-if="active" :key="active.record.id" class="reading">
+        <template v-for="{record,boxes} in [active]" :key="record.id">
+          <header class="reading-head">
+            <button class="back" @click="activeId=''"><ChevronLeft :size="16"/>返回</button>
+            <strong>{{ record.id }}</strong>
+            <span class="history-badge" :class="badgeStyle(record)">{{ record.verdict || ui.unknown }}</span>
+            <ReviewBadge :summary="record.reportRevisionSummary" />
+            <button class="tool" :disabled="!record.effectiveReportDocument" title="人工复核" aria-label="人工复核" @click="openReview(record)"><ClipboardCheck :size="16"/></button>
+            <button class="tool danger" :disabled="deletingId === record.id" title="删除本条记录" aria-label="删除本条记录" @click="deleteRecord(record)"><Trash2 :size="16"/></button>
+          </header>
+          <div class="reading-main">
+            <div class="reading-left">
+              <button class="history-card__image" :style="imageStyleOf(record)" :disabled="!canShowImage(record)" title="放大图片" @click="openImage(record)">
+                <img v-if="canShowImage(record)" :src="fullUrlOf(record)" :alt="record.id" @error="markImageFailed(fullUrlOf(record))" />
+                <ImageOff v-else :size="28"/>
+                <ComponentOverlay v-if="overlayBoxes.length && canShowImage(record)" :boxes="overlayBoxes" />
+              </button>
+              <ComponentLegend :boxes="boxes" :show-all="showAll" :selected="selectedBox"
+                               @toggle="toggleBoxes" @select="selectBox" />
+            </div>
             <div class="history-card__body">
-              <div class="history-card__topline">
-                <strong>{{ record.id }}</strong>
-                <div class="history-card__actions">
-                  <span class="history-badge" :class="{
-                    'history-badge--ok': record.verdict === ui.compliant,
-                    'history-badge--bad': record.verdict === ui.nonCompliant,
-                    'history-badge--suspected': record.verdict === verdictLabels.suspected
-                  }">
-                    {{ record.verdict || ui.unknown }}
-                  </span>
-                  <button class="history-edit" type="button" title="修订检测报告" @click="openRevisionDialog(record)">
-                    <Pencil :size="14" :stroke-width="2" />
-                    修订
-                  </button>
-                  <button class="history-delete" type="button" :disabled="deletingId === record.id" @click="deleteRecord(record)">
-                    {{ deletingId === record.id ? ui.deleting : ui.delete }}
-                  </button>
-                </div>
-              </div>
+              <p v-if="error" class="danger">{{ error }}</p>
+              <p v-if="revisionMessage" role="status" class="saved">{{ revisionMessage }}</p>
               <dl class="history-card__meta">
                 <div>
                   <dt>{{ ui.createdAt }}</dt>
@@ -389,21 +460,47 @@ onMounted(loadHistory)
                 </div>
                 <div>
                   <dt>{{ ui.scope }}</dt>
-                  <dd>{{ record.scope || ui.unknown }}</dd>
+                  <dd>{{ record.scope || (record.identityNote ? '设施类型待确认' : ui.unknown) }}</dd>
+                </div>
+                <div v-if="reviewKind(record.reportRevisionSummary) === 'rejudged'" class="verdict-change">
+                  <dt>结论变化</dt>
+                  <dd>模型原判：{{ modelVerdictOf(record) }} → 人工改判：<strong>{{ record.verdict }}</strong></dd>
                 </div>
                 <div>
                   <dt>{{ ui.query }}</dt>
                   <dd>{{ record.query }}</dd>
                 </div>
               </dl>
-              <div v-if="hasYoloBoxes(record)" class="history-card__hint">{{ ui.yoloPreview }}</div>
-              <div v-if="hasYoloBoxes(record)" class="history-yolo-legend history-yolo-legend--card">
-                <span v-for="item in yoloLegendOf(record).slice(0, 4)" :key="`${record.id}-${item}`">{{ item }}</span>
-              </div>
-              <div v-if="!hasReportCorrection(record)" class="history-labels">
+              <details class="history-report" open>
+                <summary class="history-action">
+                  <span class="history-action__icon"><FileText :size="16" :stroke-width="2" /></span>
+                  <strong class="history-action__label">{{ ui.report }}</strong>
+                  <span class="history-action__meta">{{ reportSource(record) }}</span>
+                  <ChevronDown class="history-action__chevron" :size="16" :stroke-width="2" />
+                </summary>
+                <div class="history-report__content">
+                  <ReportViewer
+                    :image="previewUrlOf(record)"
+                    :document="record.effectiveReportDocument"
+                    :text="record.effectiveResponse || record.response"
+                  />
+                  <details v-if="hasReportCorrection(record)" class="history-report__original">
+                    <summary>查看模型原始报告</summary>
+                    <ReportViewer
+                      :image="previewUrlOf(record)"
+                      :document="record.modelReportDocument"
+                      :text="record.modelResponse || record.response"
+                    />
+                  </details>
+                </div>
+              </details>
+              <p v-if="record.identityNote && !findingsChanged(record)" class="history-conflict">
+                {{ record.identityNote.reason }}{{ record.identityNote.advice }}
+              </p>
+              <div v-else-if="!findingsChanged(record)" class="history-labels">
                 <span v-for="label in labelsOf(record)" :key="`${record.id}-${label}`">{{ label }}</span>
               </div>
-              <p v-else class="history-card__manual-note">当前结论已人工修订，以完整报告为准。</p>
+              <p v-else class="history-card__manual-note">报告已人工修订，以完整报告为准。</p>
               <section :class="['history-review-note', { 'history-review-note--empty': !reviewNoteOf(record) }]">
                 <div class="history-review-note__heading">
                   <span class="history-review-note__icon">
@@ -415,17 +512,28 @@ onMounted(loadHistory)
                     {{ latestReportRevision(record).editor?.name || '当前用户' }}
                   </span>
                 </div>
-                <p>{{ reviewNoteOf(record) || '当前记录尚未进行人工复核。' }}</p>
+                <p>{{ reviewNoteOf(record) || (reportRevisionCount(record) ? '未填写复核说明。' : '当前报告待复核。') }}</p>
+                <details v-if="record.reviews?.length" class="legacy-reviews">
+                  <summary>旧版复核意见（{{ record.reviews.length }}）</summary>
+                  <p v-for="item in record.reviews" :key="item.id">
+                    <strong>{{ item.reviewer }} · {{ item.createdText }}</strong>
+                    <span v-if="item.acceptModelResult != null">{{ item.acceptModelResult ? '认可原结果' : '不认可原结果' }}</span>
+                    <span v-if="item.correctedVerdict">建议结论：{{ verdictLabels[item.correctedVerdict] || item.correctedVerdict }}</span>
+                    <span v-if="item.correctedLabels?.length">建议标签：{{ item.correctedLabels.join('、') }}</span>
+                    <span v-if="item.errorSource">错误来源：{{ item.errorSource }}</span>
+                    <span v-if="item.comment">{{ item.comment }}</span>
+                  </p>
+                </details>
               </section>
               <details v-if="reportRevisionCount(record)" class="history-revisions">
                 <summary class="history-action">
                   <span class="history-action__icon"><History :size="16" :stroke-width="2" /></span>
-                  <strong class="history-action__label">修改记录</strong>
-                  <span class="history-action__meta">{{ reportRevisionCount(record) }} 个人工版本</span>
+                  <strong class="history-action__label">复核记录</strong>
+                  <span class="history-action__meta">{{ reportRevisionCount(record) }} 次复核</span>
                   <ChevronDown class="history-action__chevron" :size="16" :stroke-width="2" />
                 </summary>
                 <div class="history-revisions__body">
-                  <RevisionTimeline :revisions="reportRevisionsOf(record)" />
+                  <RevisionTimeline :revisions="reportRevisionsOf(record)" :model-verdict="modelVerdictOf(record)" />
                 </div>
               </details>
               <details class="history-trace">
@@ -434,14 +542,14 @@ onMounted(loadHistory)
                   <strong class="history-action__label">{{ ui.traceTitle }}</strong>
                   <span class="history-action__meta">
                     {{ traceStagesOf(record).length }} 个阶段 ·
-                    {{ formatDuration(record.trace?.summary?.totalDurationMs) }}
+                    {{ totalDurationOf(record) }}
                   </span>
                   <ChevronDown class="history-action__chevron" :size="16" :stroke-width="2" />
                 </summary>
                 <div v-if="traceStagesOf(record).length" class="history-trace__body">
                   <div class="history-trace__summary">
                     <span>共 {{ traceStagesOf(record).length }} 个阶段</span>
-                    <span>总耗时 {{ formatDuration(record.trace?.summary?.totalDurationMs) }}</span>
+                    <span>总耗时 {{ totalDurationOf(record) }}</span>
                     <span v-if="traceIssuesOf(record).length">{{ traceIssuesOf(record).length }} 项复核关注</span>
                   </div>
                   <ol class="history-trace__timeline">
@@ -456,7 +564,7 @@ onMounted(loadHistory)
                           <strong>{{ stageTitleOf(stage) }}</strong>
                           <span>{{ stageStatusText(stage) }} · {{ formatDuration(stage.durationMs) }}</span>
                         </div>
-                        <p>{{ stageMainText(stage) }}</p>
+                        <p>{{ stageMainText(stage, record) }}</p>
                       </div>
                     </li>
                   </ol>
@@ -467,81 +575,49 @@ onMounted(loadHistory)
                 </div>
                 <p v-else class="history-trace__empty">{{ ui.traceEmpty }}</p>
               </details>
-              <details class="history-report">
-                <summary class="history-action">
-                  <span class="history-action__icon"><FileText :size="16" :stroke-width="2" /></span>
-                  <strong class="history-action__label">{{ ui.report }}</strong>
-                  <span class="history-action__meta">{{ ui.reportHint }}</span>
-                  <ChevronDown class="history-action__chevron" :size="16" :stroke-width="2" />
-                </summary>
-                <div class="history-report__content">
-                  <ReportViewer
-                    :image="record.imageUrl"
-                    :document="record.effectiveReportDocument"
-                    :text="record.effectiveResponse || record.response"
-                    :revised="hasReportCorrection(record)"
-                  />
-                  <details v-if="hasReportCorrection(record)" class="history-report__original">
-                    <summary>查看模型原始报告</summary>
-                    <ReportViewer
-                      :image="record.imageUrl"
-                      :document="record.modelReportDocument"
-                      :text="record.modelResponse || record.response"
-                    />
-                  </details>
-                </div>
-              </details>
-            </div>
-          </article>
-        </div>
-
-        <div v-if="payload.records.length" class="history-pager">
-          <span>{{ ui.total }} {{ payload.pages || 1 }} {{ ui.page }}</span>
-          <button class="history-button" type="button" :disabled="page <= 1 || loading" @click="setPage(1)">{{ ui.firstPage }}</button>
-          <button class="history-button" type="button" :disabled="page <= 1 || loading" @click="goPage(-1)">{{ ui.previous }}</button>
-          <button
-            v-for="item in visiblePages"
-            :key="item"
-            class="history-button history-button--number"
-            :class="{ 'history-button--active': item === page }"
-            type="button"
-            @click="setPage(item)"
-          >
-            {{ item }}
-          </button>
-          <button class="history-button" type="button" :disabled="page >= payload.pages || loading" @click="goPage(1)">{{ ui.next }}</button>
-          <button class="history-button" type="button" :disabled="page >= payload.pages || loading" @click="setPage(payload.pages || 1)">{{ ui.lastPage }}</button>
-        </div>
-      </section>
-    </div>
-
-    <div v-if="selectedImage" class="history-preview" @click.self="closeImage">
-      <div class="history-preview__dialog">
-        <button class="history-preview__close" type="button" @click="closeImage">x</button>
-        <div class="history-preview__image" :style="imageStyleOf(selectedImage)">
-          <img
-            v-if="canShowImage(selectedImage)"
-            :src="previewUrlOf(selectedImage)"
-            :alt="selectedImage.id"
-            @error="markImageFailed(previewUrlOf(selectedImage))"
-          />
-          <span v-else>{{ ui.image }}</span>
-          <div v-if="hasYoloBoxes(selectedImage)" class="history-yolo-overlay history-yolo-overlay--preview">
-            <div v-for="box in yoloBoxesOf(selectedImage)" :key="box.id" class="history-yolo-box" :style="boxStyleOf(box)">
-              <span>{{ box.index }}</span>
             </div>
           </div>
-        </div>
-        <div v-if="hasYoloBoxes(selectedImage)" class="history-yolo-legend history-yolo-legend--preview">
-          <span v-for="item in yoloLegendOf(selectedImage)" :key="`${selectedImage.id}-${item}`">{{ item }}</span>
-        </div>
+        </template>
+      </article>
+    </div>
+    <nav class="history-pager" aria-label="历史翻页">
+      <button class="tool" :disabled="page<=1 || loading" :aria-label="ui.firstPage" :title="ui.firstPage" @click="setPage(1)"><ChevronsLeft :size="17"/></button>
+      <button class="tool" :disabled="page<=1 || loading" :aria-label="ui.previous" :title="ui.previous" @click="goPage(-1)"><ChevronLeft :size="17"/></button>
+      <span aria-live="polite">{{ page }} / {{ payload.pages || 1 }}</span>
+      <button class="tool" :disabled="page>=payload.pages || loading" :aria-label="ui.next" :title="ui.next" @click="goPage(1)"><ChevronRight :size="17"/></button>
+      <button class="tool" :disabled="page>=payload.pages || loading" :aria-label="ui.lastPage" :title="ui.lastPage" @click="setPage(payload.pages)"><ChevronsRight :size="17"/></button>
+    </nav>
+
+    <Teleport to="body">
+    <div v-if="selectedImage && active" class="history-preview" role="dialog" aria-label="图片预览" aria-modal="true" @click.self="closeImage">
+      <div class="history-preview__dialog">
+        <button class="history-preview__close" type="button" aria-label="关闭预览" @click="closeImage"><X :size="18" /></button>
+        <button type="button" class="history-preview__image" :style="imageStyleOf(selectedImage)"
+                :title="overlayBoxes.length ? '按住查看原图' : undefined" @keydown.esc="closeImage">
+          <img v-if="previewUrlOf(selectedImage) !== fullUrlOf(selectedImage) && canShowImage(selectedImage)"
+               class="history-preview__placeholder" :src="previewUrlOf(selectedImage)" alt="" />
+          <img
+            v-if="fullUrlOf(selectedImage) && !failedImages.has(fullUrlOf(selectedImage))"
+            :src="fullUrlOf(selectedImage)"
+            :draggable="false"
+            :alt="selectedImage.id"
+            @error="markImageFailed(fullUrlOf(selectedImage))"
+          />
+          <span v-else>{{ ui.image }}</span>
+          <ComponentOverlay v-if="overlayBoxes.length" :boxes="overlayBoxes" />
+        </button>
+        <ComponentLegend :boxes="active.boxes" :show-all="showAll" :selected="selectedBox"
+                         @toggle="toggleBoxes" @select="selectBox" />
         <div class="history-preview__meta">
           <strong>{{ selectedImage.id }}</strong>
+          <ReviewBadge :summary="selectedImage.reportRevisionSummary" />
           <span>{{ selectedImage.createdText }}</span>
           <span>{{ selectedImage.verdict || ui.unknown }} / {{ selectedImage.scope || ui.unknown }}</span>
         </div>
       </div>
     </div>
+
+    </Teleport>
 
     <ReportRevisionDialog
       v-if="revisionRecord"
@@ -549,194 +625,63 @@ onMounted(loadHistory)
       :saving="revisionSaving"
       :error="revisionError"
       @save="saveReportRevision"
-      @cancel="closeRevisionDialog"
+      @cancel="closeReview"
     />
   </div>
 </template>
 
 <style scoped>
-.history-page {
-  min-height: 100vh;
-  padding: 96px 0 40px;
-  background: var(--bg-secondary);
+.history-page { min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; gap:14px; padding-block:16px; }
+.history-toolbar, .history-pager, .reading-head, .row-info, .back { display:flex; align-items:center; gap:10px; }
+.history-toolbar h1 { font-size:22px; margin-right:auto; white-space:nowrap; }
+h1 small { color:var(--text-secondary); font-size:13px; font-weight:400; }
+.history-toolbar select, .history-toolbar input, .tool { height:35px; border-radius:6px; background:white; border:1px solid var(--color-gray-200); font-size:13px; color:var(--text-primary); }
+.history-toolbar input { padding:0 10px; width:245px; min-width:0; }
+.history-toolbar select { padding:0 6px; }
+.tool { display:grid; place-items:center; flex:0 0 35px; }
+.tool:hover:not(:disabled), .back:hover { color:var(--color-primary-dark); border-color:currentColor; }
+button:disabled { opacity:.45; cursor:default; }
+.danger { color:var(--color-primary-dark); }
+.saved { color:var(--color-success); }
+.sheet { position:relative; min-height:0; }
+.history-grid, .reading, .history-status { position:absolute; inset:0; }
+.history-grid { display:grid; grid-template-columns:repeat(var(--cols),minmax(0,1fr)); grid-template-rows:repeat(var(--rows),minmax(0,1fr)); gap:14px; touch-action:pan-y pinch-zoom; }
+.history-status { display:flex; justify-content:center; align-items:center; gap:10px; background:#f4f6f5ed; color:var(--text-secondary); font-size:14px; }
+.ticket { color:inherit; min-width:0; background:white; display:grid; grid-template-rows:minmax(0,1fr) auto auto; border:1px solid var(--color-gray-200); border-radius:8px; overflow:hidden; text-align:left; box-shadow:var(--shadow-sm); }
+.ticket:hover { border-color:var(--color-primary); }
+.thumb { display:grid; place-items:center; background:#e8edeb; container-type:size; overflow:hidden; }
+.fit { position:relative; width:min(100cqw, calc(100cqh * var(--image-ratio,1.33333))); aspect-ratio:4/3; }
+.fit img, .history-card__image img { width:100%; height:100%; object-fit:contain; }
+.fit img { position:absolute; inset:0; }
+.row-info { padding:9px 12px 0; justify-content:space-between; font-size:14px; }
+.row-info strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ticket { container-type:inline-size; }
+.row-info.meta { padding-block:5px 9px; color:var(--text-secondary); font-size:12px; gap:6px; }
+.meta time { margin-right:auto; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.marker-count { white-space:nowrap; }
+@container (width < 320px) {
+  .meta .marker-count { display:none; }
 }
-
-.history-page__container {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.history-hero,
-.history-panel,
-.history-card {
-  background: var(--bg-primary);
-  border: 1px solid var(--color-gray-200);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-sm);
-}
-
-.history-hero {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--spacing-xl);
-  padding: 24px 28px;
-  align-items: flex-end;
-}
-
-.history-hero__eyebrow {
-  color: var(--color-primary);
-  font-size: var(--font-size-sm);
-  font-weight: 600;
-}
-
-.history-hero h1 {
-  margin: var(--spacing-xs) 0;
-  font-size: var(--font-size-3xl);
-  line-height: 1.2;
-}
-
-.history-hero p,
-.history-status,
-.history-card__meta,
-.history-report__content {
-  color: var(--text-secondary);
-}
-
-.history-hero__stat {
-  text-align: right;
-}
-
-.history-hero__stat strong {
-  display: block;
-  font-size: var(--font-size-3xl);
-  line-height: 1;
-}
-
-.history-panel {
-  padding: 22px;
-}
-
-.history-toolbar {
-  display: grid;
-  grid-template-columns: minmax(160px, 220px) minmax(240px, 1fr) max-content max-content;
-  gap: var(--spacing-md);
-  align-items: end;
-  margin-bottom: var(--spacing-md);
-}
-
-.history-toolbar label {
-  display: grid;
-  gap: var(--spacing-xs);
-  color: var(--text-tertiary);
-  font-size: var(--font-size-sm);
-}
-
-.history-toolbar select,
-.history-toolbar input {
-  min-height: 44px;
-  border: 1px solid var(--color-gray-200);
-  border-radius: var(--radius-lg);
-  padding: 0 var(--spacing-md);
-  background: var(--bg-primary);
-  color: var(--text-primary);
-}
-
-.history-status {
-  min-height: 24px;
-  margin-bottom: var(--spacing-md);
-  font-size: var(--font-size-sm);
-}
-
-.history-status__success {
-  color: var(--color-success);
-  font-weight: 650;
-}
-
-.history-empty {
-  padding: var(--spacing-2xl);
-  text-align: center;
-  color: var(--text-secondary);
-  background: var(--bg-secondary);
-  border-radius: var(--radius-lg);
-}
-
-.history-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.history-card {
-  overflow: hidden;
-  min-width: 0;
-}
-
-.history-card__image {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 4 / 3;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 0;
-  background: var(--bg-tertiary);
-  cursor: zoom-in;
-}
-
-.history-card__image:disabled {
-  cursor: default;
-}
-
-.history-card__image img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #111;
-}
-
-.history-card__image > span {
-  display: grid;
-  width: 100%;
-  height: 100%;
-  place-items: center;
-  color: var(--text-secondary);
-  background: var(--bg-secondary);
-}
-
-.history-card__body {
-  padding: 16px 17px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-sm);
-}
-
-.history-card__topline {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--spacing-sm);
-  align-items: center;
-}
-
-.history-card__actions {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-xs);
-}
-
-.history-card__topline strong {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
+.reading { display:grid; grid-template-rows:auto minmax(0,1fr); background:white; border:1px solid var(--color-gray-200); border-radius:8px; }
+.reading-head { padding:10px 16px; font-size:14px; border-bottom:1px solid var(--color-gray-100); }
+.reading-head strong { overflow-wrap:anywhere; }
+.reading-head .review-badge { margin-right:auto; }
+.back { gap:3px; color:var(--text-secondary); white-space:nowrap; }
+.reading-main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.1fr); min-height:0; }
+.reading-left, .history-card__body { min-width:0; overflow:auto; overscroll-behavior:contain; padding:18px; }
+.reading-left { border-right:1px solid var(--color-gray-100); display:flex; flex-direction:column; }
+.history-card__image { flex:none; display:grid; place-items:center; position:relative; width:min(100%,calc(44dvh * var(--image-ratio,1.33333))); aspect-ratio:4/3; margin:0 auto 12px; background:#edf0ef; cursor:zoom-in; }
+.reading-left .component-legend { min-height:142px; }
+.history-card__body { display:flex; flex-direction:column; gap:12px; }
+.history-card__body > * { flex:none; }
+.history-pager { justify-content:center; font-size:13px; font-variant-numeric:tabular-nums; }
+.history-pager span { min-width:75px; text-align:center; }
 .history-badge {
   background: #596d70;
   flex: 0 0 auto;
   padding: 2px var(--spacing-sm);
   border-radius: var(--radius-full);
   color: var(--text-inverse);
-  background: var(--color-primary);
   font-size: var(--font-size-xs);
 }
 
@@ -748,44 +693,8 @@ onMounted(loadHistory)
   background: var(--color-primary);
 }
 
-.history-badge--suspected {
-  background: #97500c;
-}
-
-.history-edit,
-.history-delete {
-  display: inline-flex;
-  min-height: 28px;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 0 var(--spacing-sm);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-gray-200);
-  background: var(--bg-secondary);
-  font-size: var(--font-size-xs);
-  white-space: nowrap;
-}
-
-.history-edit {
-  color: var(--text-secondary);
-}
-
-.history-edit:hover {
-  border-color: rgba(239, 59, 57, 0.28);
-  background: var(--color-primary-subtle);
-  color: var(--color-primary-dark);
-}
-
-.history-delete {
-  min-height: 28px;
-  color: var(--color-primary);
-}
-
-.history-delete:disabled {
-  color: var(--text-tertiary);
-  cursor: not-allowed;
-}
+.history-badge--suspected { background: #c33430; }
+.current-task { font-size: 13px; color: #b12f2a; text-decoration: underline; white-space: nowrap; }
 
 .history-card__meta {
   display: grid;
@@ -962,6 +871,9 @@ details[open] > .history-action .history-action__chevron {
   white-space: pre-wrap;
 }
 
+.legacy-reviews { margin-top:12px; font-size:13px; }
+.legacy-reviews summary { cursor:pointer; }
+.legacy-reviews span { display:block; }
 .history-review-note--empty {
   background: #fafafa;
 }
@@ -1086,8 +998,6 @@ details[open] > .history-action .history-action__chevron {
 
 .history-report__content {
   margin-top: var(--spacing-sm);
-  max-height: 520px;
-  overflow: auto;
   line-height: 1.75;
   font-size: var(--font-size-sm);
 }
@@ -1110,127 +1020,20 @@ details[open] > .history-action .history-action__chevron {
   color: var(--color-primary-dark);
 }
 
-.history-pager {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: var(--spacing-sm);
-  margin-top: var(--spacing-lg);
-  overflow-x: auto;
-  color: var(--text-secondary);
-  font-size: var(--font-size-sm);
-}
-
-.history-pager span,
-.history-yolo-overlay {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
-.history-yolo-box {
-  position: absolute;
-  border: 2px solid #dc2626;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18) inset;
-}
-
-.history-yolo-box span {
-  position: absolute;
-  left: 4px;
-  top: 4px;
-  display: grid;
-  width: 24px;
-  height: 24px;
-  place-items: center;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.82);
-  background: #dc2626;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 700;
-  line-height: 1;
-  box-shadow: 0 6px 16px rgba(220, 38, 38, 0.22);
-}
-
-.history-yolo-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.history-yolo-legend span {
-  max-width: 100%;
-  padding: 3px 8px;
-  border-radius: var(--radius-full);
-  background: rgba(220, 38, 38, 0.08);
-  color: #991b1b;
-  font-size: var(--font-size-xs);
-  line-height: 1.35;
-}
-
-.history-yolo-legend--card span {
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.history-yolo-legend--preview {
-  margin-top: var(--spacing-sm);
-}
-
-.history-card__hint {
-  display: inline-flex;
-  align-self: flex-start;
-  padding: 3px var(--spacing-sm);
-  border-radius: var(--radius-full);
-  background: rgba(220, 38, 38, 0.08);
-  color: #b91c1c;
-  font-size: var(--font-size-xs);
-  line-height: 1.35;
-}
-
-.history-button {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-.history-button {
-  min-height: 38px;
-  min-width: 58px;
-  padding: 0 var(--spacing-md);
-  border-radius: var(--radius-full);
-  border: 1px solid var(--color-gray-200);
-  background: var(--bg-secondary);
-  color: var(--text-primary);
-}
-
-.history-button:disabled {
-  color: var(--text-tertiary);
-  cursor: not-allowed;
-}
-
-.history-button--number {
-  min-width: 38px;
-  padding: 0 var(--spacing-sm);
-}
-
-.history-button--danger {
-  color: var(--text-inverse);
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-}
-
-.history-button--active {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-  color: var(--text-inverse);
+.history-conflict {
+  margin: 0;
+  border-left: 3px solid #bd802a;
+  padding: 7px 10px;
+  background: #fff8ef;
+  color: #764716;
+  font-size: 13px;
+  line-height: 1.65;
 }
 
 .history-preview {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 1100;
   display: grid;
   place-items: center;
   padding: var(--spacing-xl);
@@ -1239,8 +1042,10 @@ details[open] > .history-action .history-action__chevron {
 
 .history-preview__dialog {
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: min(980px, 96vw);
-  max-height: 92vh;
+  max-height: 94dvh;
   padding: var(--spacing-lg);
   border-radius: var(--radius-xl);
   background: var(--bg-primary);
@@ -1249,6 +1054,9 @@ details[open] > .history-action .history-action__chevron {
 }
 
 .history-preview__close {
+  z-index: 1;
+  display: grid;
+  place-items: center;
   position: absolute;
   top: var(--spacing-sm);
   right: var(--spacing-sm);
@@ -1260,20 +1068,36 @@ details[open] > .history-action .history-action__chevron {
 }
 
 .history-preview__image {
+  display: block;
+  flex: none;
+  padding: 0;
+  border: none;
+  background: #111;
+  user-select: none;
+  -webkit-touch-callout: none;
   position: relative;
-  width: 100%;
-  max-height: 72vh;
+  width: min(100%, calc(59dvh * var(--image-ratio, 2)));
+  margin: 0 auto 12px;
+  max-height: 59dvh;
 }
 
 .history-preview img {
+  position: relative;
+  display: block;
   width: 100%;
-  max-height: 72vh;
+  max-height: 59dvh;
   object-fit: contain;
-  background: #111;
 }
 
-.history-yolo-overlay--preview .history-yolo-box {
-  border-width: 3px;
+.history-preview img.history-preview__placeholder {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+}
+
+.history-preview__dialog .component-legend { min-height: 136px; }
+.history-preview__image:active :deep(.component-overlay) {
+  visibility: hidden;
 }
 
 .history-preview__meta {
@@ -1288,46 +1112,40 @@ details[open] > .history-action .history-action__chevron {
   color: var(--text-primary);
 }
 
-@media (max-width: 1024px) {
-  .history-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+@media(max-width:780px) {
+  .history-page { padding:10px 12px; gap:10px; }
+  .history-grid { gap:10px; }
+  .history-toolbar { display:grid; grid-template-columns:1fr 1fr 35px 35px; gap:6px; }
+  .history-toolbar h1 { grid-column:1/3; font-size:18px; }
+  .history-toolbar input { width:100%; grid-column:1/-1; grid-row:3; }
+  .history-toolbar select { min-width:0; width:100%; grid-row:2; }
+  .history-toolbar select:first-of-type { grid-column:1/2; }
+  .history-toolbar select:last-of-type { grid-column:2/-1; }
+  .reading-main { display:block; overflow:auto; }
+  .reading-left, .history-card__body { overflow:visible; border:none; padding:12px; }
+  .reading-left .component-legend { max-height: 24dvh; }
+  .history-card__image { width:min(100%,calc(28dvh * var(--image-ratio,1.33333))); }
+  .reading-head { padding:8px 6px; gap:5px; font-size:12px; }
+  .history-preview { padding:10px; }
+  .history-preview__dialog { width:100%; padding:14px; min-width:0; }
+  .history-preview__meta { overflow-wrap:anywhere; gap:6px 12px; }
+  .history-review-note__heading, .history-trace__stage-heading { align-items:flex-start; flex-wrap:wrap; }
+  .history-review-note__meta { width:100%; margin-left:40px; text-align:left; }
+  .history-review-note p { padding-left:0; }
 }
-
-@media (max-width: 768px) {
-  .history-hero,
-  .history-toolbar {
-    grid-template-columns: 1fr;
-  }
-
-  .history-hero {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-  }
-
-  .history-hero__stat {
-    text-align: left;
-  }
-
-  .history-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .history-review-note__heading,
-  .history-trace__stage-heading {
-    align-items: flex-start;
-    flex-wrap: wrap;
-  }
-
-  .history-review-note__meta {
-    width: 100%;
-    margin-left: 40px;
-    text-align: left;
-  }
-
-  .history-review-note p {
-    padding-left: 0;
-  }
+@media(max-width:480px) {
+  .reading-head { display:grid; grid-template-columns:auto 1fr 35px 35px; }
+  .reading-head .history-badge { grid-row:2; grid-column:1/3; justify-self:start; }
+  .reading-head .review-badge { grid-row:2; grid-column:2/-1; justify-self:end; margin-right:0; }
+}
+@media(max-height:500px) {
+  .history-page { gap:5px; padding-block:6px; }
+  .history-toolbar h1, .row-info.meta .marker-count { display:none; }
+  .row-info.meta { padding:0 8px 4px; }
+  .history-toolbar input { flex:1; }
+  .row-info { padding:4px 8px; }
+  .reading-left, .history-preview__dialog { display:grid; grid-template-columns: 1fr 1fr; align-items:start; gap:10px; padding:6px; }
+  .history-preview__meta { grid-column:1/-1; }
+  .reading-left .component-legend, .history-preview__dialog .component-legend { max-height: 44dvh; }
 }
 </style>

@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { BookOpen, ChevronDown, CircleCheck } from 'lucide-vue-next'
 import ReportDetail from './ReportDetail.vue'
+import { visibleConclusion } from './observation'
 import { verdictLabels } from './verdict'
 
 const props = defineProps({
@@ -15,10 +16,7 @@ const props = defineProps({
     type: String,
     default: ''
   },
-  revised: {
-    type: Boolean,
-    default: false
-  }
+  reviewStatus: String
 })
 
 const parseText = (text) => {
@@ -49,10 +47,16 @@ const parseText = (text) => {
 
 const report = computed(() => props.document || parseText(props.text))
 const screening = computed(() => report.value.screening)
+const observation = computed(() => visibleConclusion(report.value))
 const findings = computed(() => screening.value?.findings || [])
-const clear = computed(() => report.value.verdict === 'screened')
-const inconclusive = computed(() => ['unknown', 'partial'].includes(report.value.verdict))
+const clear = computed(() => ['screened', 'qualified'].includes(report.value.verdict))
+const inconclusive = computed(() => ['unknown', 'partial', 'body_screened', 'not_assessed'].includes(report.value.verdict))
 const status = computed(() => {
+  const confirmed = findings.value.filter(item => item.level === 'confirmed').length
+  if (confirmed) {
+    const suspected = findings.value.length - confirmed
+    return `明确关位 ${confirmed} 处` + (suspected ? ` · 疑似 ${suspected} 处` : '')
+  }
   if (findings.value.length) return `发现 ${findings.value.length} 项疑似隐患`
   return verdictLabels[report.value.verdict] || '无法判断'
 })
@@ -72,29 +76,30 @@ const advice = computed(() => {
 <template>
   <div class="report-viewer">
     <header class="report-viewer__summary">
-      <img v-if="image" :src="image" alt="" width="44" height="44" />
+      <img v-if="image" :src="image" alt="" width="44" height="44" loading="lazy" decoding="async" />
       <div class="report-viewer__source">
         <strong :title="title">{{ title }}</strong>
-        <small v-if="revised">已人工修订</small>
-        <small v-else-if="imageName && !findings.length && screening">{{ screening.facility }}</small>
+        <small v-if="imageName && !findings.length && screening">{{ screening.facility }}</small>
+        <small v-if="reviewStatus">{{ reviewStatus }}</small>
       </div>
       <span class="report-viewer__badge" :data-verdict="report.verdict">{{ status }}</span>
     </header>
 
+    <ReportDetail v-if="findings.length && screening.scene" title="图片内容" :text="screening.scene" />
     <section v-for="(finding, i) in findings" :key="i" class="finding">
       <h3><span>{{ i + 1 }}</span>{{ screening.facility }}</h3>
       <div class="finding__type">{{ finding.category }}</div>
       <p class="finding__description">{{ finding.description }}</p>
       <ReportDetail v-if="finding.detail" title="图片内容" :text="finding.detail" />
-      <ReportDetail title="整改建议" :text="finding.action" action />
+      <ReportDetail :title="finding.level === 'suspected' ? '核验建议' : '整改建议'" :text="finding.action" action />
     </section>
 
-    <template v-if="!findings.length">
+    <template v-if="!findings.length && observation">
       <p v-if="clear" class="report-viewer__clear">
-        <CircleCheck :size="18" />{{ report.conclusion }}
+        <CircleCheck :size="18" />{{ observation }}
       </p>
       <ReportDetail v-else :title="report.verdict === 'unknown' ? '核验情况' : '图片内容'"
-                    :text="report.conclusion" />
+                    :text="observation" />
     </template>
     <ReportDetail v-if="advice" action :text="advice"
                   :title="findings.length || clear ? '维护建议' : inconclusive ? '核验建议' : '整改建议'" />
@@ -156,7 +161,7 @@ const advice = computed(() => {
 }
 .report-viewer__badge[data-verdict="suspected"] {
   color: #fff;
-  background: #bd4d0c;
+  background: #c33430;
 }
 .report-viewer__badge[data-verdict="unqualified"] {
   color: #b12f2a;
@@ -167,6 +172,7 @@ const advice = computed(() => {
   color: #147153;
   background: #e5f6ee;
 }
+.report-viewer__badge[data-verdict="body_screened"],
 .report-viewer__badge[data-verdict="partial"] {
   color: #375c87;
   background: #edf3fb;

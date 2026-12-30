@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 from collections import Counter
 from pathlib import Path
 
@@ -10,7 +11,9 @@ from pathlib import Path
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run YOLO detection and emit JSON for XFDemo backend.")
     parser.add_argument("--weights", required=True)
-    parser.add_argument("--image", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--image")
+    source.add_argument("--worker-fd", type=int)
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--device", default="0")
@@ -111,18 +114,10 @@ def predict_components(model, image, args):
     return result, merged[:args.max_det]
 
 
-def main() -> int:
-    args = parse_args()
+def predict_image(model, args, image):
     weights = Path(args.weights)
-    image = Path(args.image)
-    if not weights.exists():
-        raise FileNotFoundError(f"weights not found: {weights}")
     if not image.exists():
         raise FileNotFoundError(f"image not found: {image}")
-
-    from ultralytics import YOLO
-
-    model = YOLO(str(weights))
     result, rows = predict_components(model, image, args)
     names = result.names or getattr(model, "names", {}) or {}
     height, width = result.orig_shape[:2]
@@ -137,7 +132,7 @@ def main() -> int:
             "bboxNorm": [x1 / width, y1 / height, x2 / width, y2 / height] if width and height else [],
             **({"viewVotes": votes, "reviewOnly": supplemental} if args.dual_view else {}),
         })
-    payload = {
+    return {
         "image": str(image),
         "weights": str(weights),
         "imgsz": args.imgsz,
@@ -147,6 +142,23 @@ def main() -> int:
         "imageHeight": int(height),
         "detections": detections,
     }
+
+def main() -> int:
+    args = parse_args()
+    if not Path(args.weights).is_file():
+        raise FileNotFoundError("weights not found")
+    from ultralytics import YOLO
+
+    model = YOLO(args.weights)
+    if args.worker_fd is not None:
+        # 独立通道隔离框架日志；父进程关闭连接时退出并释放显存。
+        with socket.socket(fileno=args.worker_fd) as sock, sock.makefile("rb") as requests:
+            for line in requests:
+                seq, path = json.loads(line)
+                payload = predict_image(model, args, Path(path))
+                sock.sendall((json.dumps([seq, payload], ensure_ascii=False)+"\n").encode())
+        return 0
+    payload = predict_image(model, args, Path(args.image))
     print("YOLO_JSON_RESULT=" + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     return 0
 

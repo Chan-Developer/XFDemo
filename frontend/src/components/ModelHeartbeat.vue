@@ -4,7 +4,7 @@ import { Activity, Link2, RefreshCw } from 'lucide-vue-next'
 import { fetchInspectionStatus } from '@/api'
 
 const emit = defineEmits(['blocked'])
-const labels = { ready: '正常', offline: '离线', degraded: '异常', pending: '检查中', unknown: '未连接' }
+const labels = { ready: '正常', offline: '离线', busy: '忙碌', degraded: '异常', pending: '检查中', unknown: '未连接' }
 const states = ref(['pending', 'pending', 'pending'])
 const checkedAt = ref('')
 const shared = ref(false)
@@ -12,6 +12,7 @@ const checking = ref(false)
 const notice = computed(() => {
   if (states.value.includes('unknown')) return '未获取到状态，请检查网络或重新登录'
   if (states.value.includes('offline')) return '检测暂不可用，服务恢复后可重试'
+  if (states.value.includes('busy')) return '心跳响应较慢，正在复查'
   if (states.value.includes('degraded')) return '最近一次调用异常，可重试'
   return ''
 })
@@ -35,7 +36,7 @@ async function refresh() {
     const payload = await fetchInspectionStatus(request.signal)
     if (controller !== request) return
     const next = [1, 2, 3].map(id => payload.models.find(model => model.id === id)?.state)
-    if (!next.every(value => ['ready', 'offline', 'degraded'].includes(value))) throw new Error('invalid status')
+    if (!next.every(value => ['ready', 'offline', 'busy', 'degraded'].includes(value))) throw new Error('invalid status')
     states.value = next
     shared.value = payload.shared === true
     checkedAt.value = new Date(payload.checkedAt).toLocaleTimeString('zh-CN', { hour12: false })
@@ -111,7 +112,7 @@ li + li { border-left: 1px solid #d9dddf; }
 strong { gap: 6px; font-size: 12px; font-weight: 500; color: #657078; min-width: 49px; }
 .ready strong { color: #14704c; }
 .offline strong { color: #bd2926; }
-.degraded strong, .notice { color: #9d5209; }
+.degraded strong, .busy strong, .notice { color: #9d5209; }
 i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .ready i { background: #19a66b; box-shadow: 0 0 0 3px #19a66b17; }
 button { width: 32px; height: 32px; flex: none; border: 0; border-radius: 50%; background: transparent; color: inherit; justify-content: center; cursor: pointer; }

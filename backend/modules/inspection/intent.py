@@ -8,11 +8,17 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from backend.modules.inspection import field_route
 from backend.modules.inspection.availability import ComponentError, invoke_required
+from backend.modules.inspection.ceiling_focus import (
+    bind_views, companion_identity, companion_view, focus_messages, is_local_q4, nozzle_retry, select_views,
+)
+from backend.modules.inspection.ceiling_search import extra_view
 from backend.modules.inspection.facility_checks import EXTENDED_TYPES
 from backend.modules.inspection.utils import strip_reasoning, trim_output
 from backend.modules.inspection.image_evidence import (
-    candidate_regions, conflicting_facility_evidence, image_review_content, review_box, same_subject,
+    cabinet_hydrant, candidate_regions, conflicting_facility_evidence, image_review_content, owns_region,
+    review_box, same_subject,
 )
 from backend.modules.inspection.parser import extract_json_object
 
@@ -46,6 +52,15 @@ INTENT_PROMPT = """你是消防设施图片的对象分类器。
 
 IMAGE_INTENT_MIN_CONFIDENCE = 0.65
 
+CABINET_IDENTITY = """看原图和同一位置的局部。先沿每只手轮向下找阀体，数清真正能接水带的大口径自由端。
+手轮、管弯头、小支阀不是额外的接入口。箱体内有独立栓阀、顶部手轮和侧向或正面出水口时，
+核对是否为室内消火栓；水带、水枪可能缺失，不能据此排除。若为接合器须给出专用标志或独立接入结构。
+区分证据不清则unknown。只返回JSON，以原图为准：
+{"inspection_type":"indoor_hydrant|water_pump_connector|unknown","identity_status":"confirmed|uncertain",
+"scope_hint":"internal_components","confidence":0.0,"evidence":"主体及位置",
+"distinguishing_evidence":"箱体、手轮与出水口的连接关系","bbox_format":"norm1000","evidence_bbox":[左,上,右,下]}。
+坐标为原图千分制整数，框住完整栓阀。"""
+
 # 只在管网与接合器的证据冲突时使用。裁剪后的弯头容易被误读成带盖接口。
 PIPE_IDENTITY = """从原图追踪阀门两侧的管路去向，区分在线控制部件和外接水带的末端。
 先看管身是否连续穿过阀体，弯头末端是否通过一圈螺栓贴合在板壁、水箱或管道上。
@@ -70,6 +85,30 @@ class IntentResult:
     @property
     def display_name(self) -> str:
         return {**INSPECTION_TYPES, **EXTENDED_TYPES}.get(self.inspection_type, self.inspection_type)
+
+
+def identity_conflict_note(review: dict) -> dict | None:
+    """只用受控类别名解释冲突。标记是候选，不能替代主体确认或据此判合格。"""
+    if review.get("error") != "unresolved_facility_conflict":
+        return None
+    conflict = review.get("conflict")
+    if not isinstance(conflict, dict):
+        return None
+    candidate, initial = conflict.get("candidateType"), conflict.get("initialType")
+    if candidate == "sprinkler" and initial == "unknown" and conflict.get("reviewedType") == "unknown":
+        return {"reason": "疑似洒水喷头，支架和溅水盘未辨清，不能确认表面是否有覆盖物。",
+                "advice": "请避开反光，从侧面近拍喷头支架、感温元件和溅水盘。"}
+    names = {**INSPECTION_TYPES, **EXTENDED_TYPES, "fire_detector": "点型火灾探测器", "sprinkler": "洒水喷头"}
+    if not all(isinstance(key, str) and key in names and key != "unknown" for key in (candidate, initial)):
+        return None
+    if initial == candidate:
+        return {"reason": f"图中有疑似{names[candidate]}，但无法确认对应位置，未判定其状态。",
+                "advice": "请将目标置于画面中心，近拍设备及安装位置。"}
+    advice = "请近拍设备主体、标识和连接部位。"
+    if {candidate, initial} == {"fire_detector", "sprinkler"}:
+        advice = "请从斜侧面近拍设备，拍清侧面开孔、底座或喷头支架。"
+    return {"reason": f"已定位到疑似{names[candidate]}，但无法与{names[initial]}区分，未判定其状态。",
+            "advice": advice}
 
 
 def explicit_intent(value: str | None) -> IntentResult | None:
@@ -108,6 +147,29 @@ DETAIL_IDENTITIES = {
 }
 
 
+def _specific_identity(branch, evidence, summary):
+    uncertain = r"未见|不确定|疑似|可能|无法|看不清|没有|并非|不能确认|不具备|未发现|未标|未印|未写"
+    if re.search(uncertain, evidence):
+        return False
+    if re.search(DETAIL_IDENTITIES[branch], evidence):
+        return True
+    if branch != "emergency_lighting":
+        return False
+    # 同一副设备的名称与结构可能分列两字段。名称只能辅助认灯，不作线路异常证据。
+    summary = summary if isinstance(summary, str) else ""
+    if re.search(uncertain, summary):
+        return False
+    detail = re.sub(r"\s+", "", evidence)
+    twin = re.search(r"(?:两|2)个(?:独立|可调节?|可旋转)?的?(?:LED)?灯头", detail, re.I)
+    marked = re.search(r"(?:标有|印有|写有|标注)\W?应急照明", detail)
+    named = re.search(r"应急双头灯|双头(?:式)?(?:消防)?应急(?:照明)?灯", summary)
+    # 两段描述必须来自同一个 secondary 对象，不从背景里的另一盏灯补证。
+    if re.search(r"旁边|相邻|另一|其他灯|普通照明灯具", summary):
+        return False
+    controls = re.search(r"测试按钮|试验按钮|独立电源盒|应急电源", detail + "；" + summary)
+    return bool(twin and (marked or (named and controls)))
+
+
 def secondary_subject(primary, grounding, detections):
     extra = grounding.get("secondary")
     if primary not in DETAIL_IDENTITIES or not isinstance(extra, dict):
@@ -118,8 +180,7 @@ def secondary_subject(primary, grounding, detections):
     if (not isinstance(branch, str) or branch not in DETAIL_IDENTITIES or branch == primary
             or extra.get("identity_status") != "confirmed" or type(confidence) not in (float, int)
             or not .8 <= confidence <= 1 or not isinstance(evidence, str)
-            or not re.search(DETAIL_IDENTITIES[branch], evidence)
-            or re.search("未见|不确定|疑似|可能|无法|看不清|没有|并非", evidence)):
+            or not _specific_identity(branch, evidence, extra.get("evidence"))):
         return None
     box = review_box(extra.get("evidence_bbox"), extra.get("bbox_format", grounding.get("bbox_format")))
     anchor = grounding.get("evidence_bbox")
@@ -267,6 +328,47 @@ def _passage_is_visible(evidence: str) -> bool:
     return True
 
 
+def _read_identity(model, messages, requires_grounding):
+    response = invoke_required(model, messages)
+    parsed = parse_intent_output(response.content)
+    data = extract_json_object(response.content) or {}
+    box = data.get("evidence_bbox")
+    usage = dict(response.usage or {})
+    # 不猜测像素框的单位。仅当已有可信分类、疑似漏填千分制声明时再读一次原图。
+    retry = (requires_grounding and parsed is not None and parsed.inspection_type != "unknown"
+             and parsed.confidence >= IMAGE_INTENT_MIN_CONFIDENCE
+             and data.get("identity_status") == "confirmed" and "bbox_format" not in data
+             and review_box(box, None) is None and review_box(box, "norm1000") is not None)
+    if retry:
+        messages[0]["content"].append({"type": "text", "text": (
+            '重新从原图独立确认主体。请返回完整分类 JSON，必须明确写出 "bbox_format":"norm1000"，'
+            'evidence_bbox 按原图千分制整数填写，不能使用像素。无法定位时返回 unknown。'
+        )})
+        second = invoke_required(model, messages)
+        for key, value in (second.usage or {}).items():
+            if isinstance(value, int):
+                usage[key] = usage.get(key, 0) + value
+        confirmed = parse_intent_output(second.content)
+        reread = extract_json_object(second.content) or {}
+        if (confirmed and confirmed.inspection_type == parsed.inspection_type
+                and reread.get("bbox_format") == "norm1000"):
+            response, parsed, data = second, confirmed, reread
+    data["evidence_bbox"] = review_box(data.get("evidence_bbox"), data.get("bbox_format"))
+    return parsed, data, response.content, usage, retry
+
+
+def _small_nozzle_retry(detections, box):
+    """首轮已圈定、但未认清的小目标。只允许一次同位置近看，不从整图挑别的主体。"""
+    if not box or (box[2]-box[0]) * (box[3]-box[1]) > .04:
+        return False
+    strong = [r for r in candidate_regions(detections) if r["confidence"] >= .65]
+    if not strong or any("/洒水喷头/" not in r["name"] for r in strong):
+        return False
+    hits = [r for r in strong if r["confidence"] >= .8
+            and same_subject(box, r["bbox"]) and same_subject(r["bbox"], box)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str | None = None,
                    detections: dict | None = None) -> tuple[IntentResult, dict[str, Any]]:
     explicit = explicit_intent(explicit_task)
@@ -274,12 +376,40 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
         return explicit, {"latencyMs": 0, "usage": {}, "error": ""}
 
     started = time.perf_counter()
+    unified = os.getenv("YOLO_MODE", "legacy") == "unified"
+    if unified and image and detections is not None and field_route.enabled(model):
+        regions = candidate_regions(detections, include_review=True, limit=None)
+        task, call = field_route.select(model, image, regions[:64])
+        branch = field_route.BRANCHES.get(task, task)
+        hint = {"hydrant_case": "appearance", "indoor_hydrant": "internal_components",
+                "outdoor_hydrant": "outdoor", "fire_extinguisher": "extinguisher",
+                "unknown": "unknown"}.get(task, "facility_checks")
+        # 主体位置取自完整候选集，不能因路由提示截断而误认为只有一台设备。
+        return IntentResult(branch, 0., hint, field_route.SCOPES[task], "task_registry"), {
+            "grounding": field_route.task_grounding(branch, regions) or call.get("grounding", {}),
+            "fieldTask": task, "taskId": call["taskId"], "usage": call["usage"],
+            "latencyMs": round(call["seconds"] * 1000), "error": ""}
     try:
-        response = invoke_required(model, build_intent_messages(query, image, detections))
-        parsed = parse_intent_output(response.content)
-        grounding = extract_json_object(response.content) or {}
-        grounding["evidence_bbox"] = review_box(grounding.get("evidence_bbox"), grounding.get("bbox_format"))
-        requires_grounding = os.getenv("YOLO_MODE", "legacy") == "unified"
+        requires_grounding = unified
+        q4 = requires_grounding and is_local_q4(model)
+        supplement = extra_view(image, detections) if q4 else None
+        focused = focus_messages(image, detections, supplement) if q4 else None
+        parsed, grounding, raw, usage, retried = _read_identity(
+            model, focused or build_intent_messages(query, image, detections), requires_grounding)
+        if focused:
+            if "views" in grounding:
+                grounding = select_views(grounding, detections, supplement)
+                parsed = parse_intent_output(json.dumps(grounding, ensure_ascii=False))
+            else:
+                bind_views(grounding, detections, supplement)
+            if not grounding.get("evidence_bbox"):
+                # 已否定的吊杆或灯具不能继续挤占第二次观察；仅提供全景，仍要求明确结构。
+                parsed, grounding, raw, extra, retried = _read_identity(
+                    model, build_intent_messages(query, image), requires_grounding)
+                usage = {k: usage.get(k, 0) + extra.get(k, 0) for k in usage.keys() | extra.keys()}
+                if parsed and parsed.inspection_type in {"fire_detector", "sprinkler"} and not _specific_identity(
+                        parsed.inspection_type, str(grounding.get("distinguishing_evidence")), parsed.evidence):
+                    grounding["identity_status"] = "uncertain"
         grounded = not requires_grounding or (
             grounding.get("identity_status") == "confirmed"
             and grounding["evidence_bbox"] is not None
@@ -290,13 +420,12 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                  or _passage_is_visible(parsed.evidence + "。" + grounding["distinguishing_evidence"]))
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
-        if (
-            parsed
-            and parsed.inspection_type != "unknown"
-            and parsed.confidence >= IMAGE_INTENT_MIN_CONFIDENCE
-            and grounded
-        ):
-            competitor = conflicting_facility_evidence(parsed.inspection_type, grounding.get("evidence_bbox"), detections)
+        retry_nozzle = (requires_grounding and parsed and parsed.inspection_type == "unknown"
+                        and not retried and _small_nozzle_retry(detections, grounding.get("evidence_bbox")))
+        if retry_nozzle or (parsed and parsed.inspection_type != "unknown"
+                            and parsed.confidence >= IMAGE_INTENT_MIN_CONFIDENCE and grounded):
+            competitor = "sprinkler" if retry_nozzle else conflicting_facility_evidence(
+                parsed.inspection_type, grounding.get("evidence_bbox"), detections)
             if competitor:
                 initial = parsed
                 messages = build_intent_messages("", image, detections)
@@ -315,24 +444,69 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                 )})
                 if {initial.inspection_type, competitor} == {"water_pump_connector", "water_supply"}:
                     messages = [{"role": "user", "content": image_review_content(image, PIPE_IDENTITY)}]
+                valve = None
+                if competitor == "indoor_hydrant":
+                    regions = [r for r in candidate_regions(detections) if r["confidence"] >= .65]
+                    valve = cabinet_hydrant(regions, grounding["evidence_bbox"])
+                    view = {"name": "阀体及端部", "bbox": valve}
+                    messages = [{"role": "user", "content": image_review_content(
+                        image, CABINET_IDENTITY, views=[view], close_up=True)}]
+                nozzle = None
+                if competitor == "sprinkler" and initial.inspection_type in {"water_supply", "unknown"}:
+                    nozzle = retry_nozzle or next(
+                        r for r in candidate_regions(detections)
+                        if r["confidence"] >= .8 and "/洒水喷头/" in r["name"]
+                        and (same_subject(r["bbox"], grounding["evidence_bbox"])
+                             or same_subject(grounding["evidence_bbox"], r["bbox"])))
+                    view = {"name": "末端结构", "bbox": nozzle["bbox"]}
+                    prompt = (
+                        "只核对局部图在原图中的这个位置。管道末端是洒水喷头，还是普通接头、阀门或其他设施？"
+                        "逐项看溅水盘、喷头支架、感温元件，至少描述一项实际可见结构。涂层或包裹本身不能证明是喷头。"
+                        "不要把整段管道或相邻目标框进来。无法辨认则unknown。仅返回JSON："
+                        '{"inspection_type":"sprinkler|unknown","identity_status":"confirmed|uncertain",'
+                        '"scope_hint":"facility_checks","confidence":0.0,"evidence":"实际看到的主体",'
+                        '"distinguishing_evidence":"可见区分结构","bbox_format":"norm1000","evidence_bbox":[左,上,右,下]}，原图千分制。')
+                    messages = [{"role": "user", "content": image_review_content(image, prompt, views=[view], close_up=True)}]
+                    if q4 and retry_nozzle:
+                        messages = nozzle_retry(image, nozzle["bbox"]) or messages
+                if competitor == "fire_door":
+                    messages[0]["content"].append({"type":"text","text":(
+                        "只比较画面主体是近拍的门顶五金还是走廊全貌。逐一观察两侧闭门器、上框中央顺序器"
+                        "及其与双扇门的连接。安全出口灯不是防火门证据。若画面重点是可确认的门组结构，"
+                        "返回fire_door并框住整组门及上框；若明确拍摄通行路径，返回evacuation_passage。"
+                        "若只是普通门或看不清则unknown。"
+                    )})
                 second = invoke_required(model, messages)
                 resolved = parse_intent_output(second.content)
                 second_grounding = extract_json_object(second.content) or {}
                 second_grounding["evidence_bbox"] = review_box(
                     second_grounding.get("evidence_bbox"), second_grounding.get("bbox_format"))
-                combined_usage = dict(response.usage or {})
+                combined_usage = dict(usage)
                 for key, value in (second.usage or {}).items():
                     if isinstance(value, int):
                         combined_usage[key] = combined_usage.get(key, 0) + value
                 resolved_ok = (
-                    resolved and resolved.inspection_type == competitor
+                    resolved and (resolved.inspection_type == competitor
+                                  or (competitor == "fire_door" and resolved.inspection_type == "evacuation_passage"
+                                      and re.search("地面|通行路径|通行空间", resolved.evidence)))
                     and resolved.confidence >= IMAGE_INTENT_MIN_CONFIDENCE
                     and resolved.evidence.strip()
                     and second_grounding.get("identity_status") == "confirmed"
                     and second_grounding["evidence_bbox"] is not None
                     and isinstance(second_grounding.get("distinguishing_evidence"), str)
                     and second_grounding["distinguishing_evidence"].strip()
-                    and not conflicting_facility_evidence(resolved.inspection_type, second_grounding.get("evidence_bbox"), detections)
+                    and (valve is None or (
+                        owns_region(valve, second_grounding["evidence_bbox"])
+                        and re.search("手轮|阀杆", second_grounding["distinguishing_evidence"])
+                        and re.search("栓口|出水|接口", second_grounding["distinguishing_evidence"])))
+                    and (nozzle is None or (
+                        _specific_identity("sprinkler", second_grounding["distinguishing_evidence"], resolved.evidence)
+                        and same_subject(second_grounding["evidence_bbox"], nozzle["bbox"])
+                        and same_subject(nozzle["bbox"], second_grounding["evidence_bbox"])))
+                    and (not conflicting_facility_evidence(resolved.inspection_type, second_grounding.get("evidence_bbox"), detections)
+                         or (competitor == "fire_door" and resolved.inspection_type == "evacuation_passage"))
+                    and (competitor != "fire_door" or resolved.inspection_type != "fire_door"
+                         or _confirmed_door(resolved, second_grounding, detections))
                 )
                 meta = {"latencyMs": int((time.perf_counter() - started) * 1000), "usage": combined_usage,
                         "error": "" if resolved_ok else "unresolved_facility_conflict",
@@ -343,9 +517,27 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
                 if resolved_ok:
                     return resolved, meta
                 return IntentResult("unknown", 0.0, "unknown", "设施类型证据相互冲突，需补拍标牌或完整主体后确认", "image_conflict"), meta
-            return parsed, {"latencyMs": latency_ms, "usage": response.usage, "error": "",
-                            "secondary": secondary_subject(parsed.inspection_type, grounding, detections),
+            secondary = secondary_subject(parsed.inspection_type, grounding, detections)
+            audit = {}
+            if focused and not supplement and not secondary:
+                # 仅在混合候选漏掉一种时补认一次。使用独立裁片，不重做已确认的主设备。
+                view = companion_view(image, detections, parsed.inspection_type, grounding["evidence_bbox"])
+                if view:
+                    audit, messages = view
+                    answer = invoke_required(model, messages)
+                    for key, value in (answer.usage or {}).items():
+                        if isinstance(value, int):
+                            usage[key] = usage.get(key, 0) + value
+                    row = companion_identity(extract_json_object(answer.content), audit["bbox"])
+                    secondary = secondary_subject(parsed.inspection_type, dict(grounding, secondary=row), detections)
+                    audit["status"] = "confirmed" if secondary else "unconfirmed"
+                    latency_ms = int((time.perf_counter() - started) * 1000)
+            return parsed, {"latencyMs": latency_ms, "usage": usage, "error": "", "formatRetry": retried,
+                            "secondary": secondary,
                             "grounding": {"bbox": grounding.get("evidence_bbox"),
+                                          **({"companion": audit} if audit else {}),
+                                          **({"view": grounding["view"]} if focused and "view" in grounding else {}),
+                                          **({"supplementalView": supplement} if supplement and focused else {}),
                                           "distinguishingEvidence": grounding.get("distinguishing_evidence")}}
         unknown = IntentResult(
             "unknown",
@@ -355,11 +547,23 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
             "qwen_vl",
             parsed.raw_output if parsed else "",
         )
+        # 门扇形态明确不代表防火属性明确；只传递原图定位，不改变主体分类。
+        candidate = {}
+        if (q4 and not grounded and parsed and parsed.confidence >= IMAGE_INTENT_MIN_CONFIDENCE
+                and grounding.get("inspection_type") in ("unknown", "fire_door")
+                and grounding.get("identity_status") == "uncertain" and grounding.get("evidence_bbox")):
+            location = dict(bbox=grounding["evidence_bbox"], evidence=parsed.evidence)
+            if re.search(r"(双开|双扇|两扇)[^，。；]{0,8}门", parsed.evidence):
+                candidate["doorCandidate"] = location
+            elif re.search("入口|门口|出入口|门洞", parsed.evidence):
+                # 入口不等于双扇防火门，只允许核对门板实物破损。
+                candidate["doorCandidate"] = dict(location, edgeOnly=True)
         return unknown, {
+            **candidate,
             "latencyMs": latency_ms,
-            "usage": response.usage,
+            "usage": usage, "formatRetry": retried,
             "error": "missing_identity_evidence" if not grounded else "low_confidence_or_unknown",
-            "rawOutput": trim_output(strip_reasoning(response.content), 800),
+            "rawOutput": trim_output(strip_reasoning(raw), 800),
         }
     except ComponentError:
         raise
@@ -376,6 +580,14 @@ def resolve_intent(model: Any, query: str, image: str | None, explicit_task: str
             "usage": {},
             "error": str(exc),
         }
+
+
+def _confirmed_door(resolved, grounding, detections):
+    evidence = resolved.evidence + "。" + grounding["distinguishing_evidence"]
+    if re.search("无法|疑似|可能|未见顺序器|不确定|看不清", evidence):
+        return False
+    return ("闭门器" in evidence and "顺序器" in evidence
+            and conflicting_facility_evidence("evacuation_passage", grounding["evidence_bbox"], detections) == "fire_door")
 
 
 def intent_trace_payload(intent: IntentResult, meta: dict[str, Any] | None = None) -> dict[str, Any]:

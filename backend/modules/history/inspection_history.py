@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import re
 import uuid
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 try:
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageOps
 except ImportError as exc:  # pragma: no cover
     Image = None
     ImageDraw = None
@@ -18,7 +20,10 @@ except ImportError as exc:  # pragma: no cover
 else:
     PIL_IMPORT_ERROR = None
 
+from flask import send_file
+
 from backend.common.images import decode_data_url, image_extension, send_image, versioned_image_url
+from backend.modules.inspection.intent import identity_conflict_note
 from backend.config.paths import INSPECTION_HISTORY_DIR, INSPECTION_HISTORY_FILE, INSPECTION_HISTORY_IMAGE_DIR
 from backend.modules.history.report_document import VERDICT_LABELS, parse_report_document
 from backend.modules.history.report_revision import (
@@ -169,6 +174,17 @@ def append_history(data, response, usage=None, finish_reason="", task="", yolo=N
         parsed["verdict"] = trace_final.get("verdict")
     if not parsed.get("labels") and trace_final.get("labels"):
         parsed["labels"] = trace_final.get("labels")
+    # 疑似项供历史检索展示；不写入确证标签，避免回流为训练真值。
+    suspected = [label for stage in (trace or {}).get("stages", [])
+                 for label in stage.get("evidenceReview", {}).get("screening", {}).get("suspectedLabels", [])]
+    review = next((stage["evidenceReview"] for stage in reversed((trace or {}).get("stages") or [])
+                   if not stage.get("superseded") and isinstance(stage.get("evidenceReview"), dict)), {})
+    if "valvePositions" in review:
+        parsed["labels"] = review.get("labels", [])
+        suspected = (review.get("screening") or {}).get("suspectedLabels", [])
+    if suspected:
+        parsed["suspectedLabels"] = list(dict.fromkeys(suspected))
+        parsed["verdict"] = "疑似隐患"
     record = {
         "id": uuid.uuid4().hex[:12],
         "createdAt": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
@@ -256,30 +272,30 @@ def trace_has_issue(record, issue_type):
     return any(issue.get("type") == issue_type for issue in trace_issues(record))
 
 
-def list_history(page, page_size, verdict_filter="", query=""):
+def list_history(page, page_size, verdict_filter="", query="", review_status=""):
     records = []
+    start = (page - 1) * page_size
+    total = 0
     grouped_reviews = reviews_by_record()
     grouped_revisions = report_revisions_by_record()
-    for original_record in read_history_records():
+    source = read_history_records()
+    filtered = bool(verdict_filter or query or review_status)
+    if not filtered:
+        # 无筛选时只解析本页报告，避免翻页时反复还原所有修订历史。
+        total = len(source)
+        source = source[start:start + page_size]
+    for original_record in source:
         record = dict(original_record)
         revision_state = report_revision_state(
             record,
             grouped_revisions.get(str(record.get("id") or ""), []),
         )
         record.update(revision_state)
-        effective_document = revision_state["effectiveReportDocument"]
-        record["modelVerdict"] = record.get("verdict") or ""
-        record["verdict"] = VERDICT_LABELS[effective_document["verdict"]]
-        record["responseExcerpt"] = revision_state["effectiveResponse"][:500]
-        if revision_state["reportRevisionSummary"]["hasCorrection"]:
-            record["labels"] = []
-        image_name = record.get("imageName") or ""
-        if image_name:
-            record["imageUrl"] = versioned_image_url("/api/history/image/", INSPECTION_HISTORY_IMAGE_DIR / image_name)
-        yolo_image_name = record.get("yoloImageName") or ""
-        if yolo_image_name:
-            record["yoloImageUrl"] = versioned_image_url("/api/history/image/", INSPECTION_HISTORY_IMAGE_DIR / yolo_image_name)
         if verdict_filter and record.get("verdict") != verdict_filter:
+            continue
+        # 兼容原来按 reviewed / corrected 汇总的调用，细分状态也在分页前筛选。
+        summary = revision_state["reportRevisionSummary"]
+        if review_status and review_status not in (summary["status"], summary["kind"]):
             continue
         if query:
             haystack = " ".join(
@@ -291,20 +307,35 @@ def list_history(page, page_size, verdict_filter="", query=""):
                     record.get("verdict", ""),
                     record.get("scope", ""),
                     " ".join(record.get("labels") or []),
-                    record.get("responseExcerpt", ""),
+                    " ".join(record.get("suspectedLabels") or []),
+                    record["effectiveResponse"],
+                    record["reviewNote"],
                 ]
             ).lower()
             if query.lower() not in haystack:
                 continue
+        if filtered:
+            total += 1
+            if not start < total <= start + page_size:
+                continue
+        # 仅本页需要访问文件系统。缩略图和原图共用版本号，保持旧记录、修订原文不变。
+        for field, name in (("imageUrl", "imageName"), ("yoloImageUrl", "yoloImageName")):
+            if record.get(name):
+                record[field] = versioned_image_url("/api/history/image/", INSPECTION_HISTORY_IMAGE_DIR / record[name])
+        if record.get("imageName"):
+            separator = "&" if "?" in record["imageUrl"] else "?"
+            record["previewImageUrl"] = record["imageUrl"] + separator + "preview=1"
+        trace = record.get("trace") or {}
+        if trace.get("inspectionType") == "unknown" and not revision_state["reportRevisionSummary"]["findingsChanged"]:
+            for stage in reversed(trace.get("stages") or []):
+                if stage.get("name") == "image_type_review":
+                    record["identityNote"] = identity_conflict_note(stage)
+                    break
         record_reviews = grouped_reviews.get(record.get("id") or "", [])
         record["reviews"] = record_reviews
         record["reviewSummary"] = summarize_reviews(record_reviews)
-        if not record.get("reviewNote") and record_reviews:
-            record["reviewNote"] = str(record_reviews[0].get("comment") or "")
         records.append(record)
-    total = len(records)
-    start = (page - 1) * page_size
-    return {"records": records[start:start + page_size], "total": total, "page": page, "page_size": page_size, "pages": (total + page_size - 1) // page_size}
+    return {"records": records, "total": total, "page": page, "page_size": page_size, "pages": (total + page_size - 1) // page_size}
 
 
 def clear_history():
@@ -336,11 +367,36 @@ def delete_history_record(record_id):
     return {"deleted": True, "id": record_id}
 
 
-def send_history_image(filename):
+@lru_cache(maxsize=96)
+def _preview_jpeg(image_path, version):
+    """只缓存压缩后的预览字节；版本取自实际文件，不能由请求参数指定。"""
+    with Image.open(image_path) as image:
+        # 先缩图再校正方向，避免对高分辨率原图做全尺寸拷贝。
+        image.thumbnail((768, 768), Image.Resampling.LANCZOS)
+        preview = ImageOps.exif_transpose(image).convert("RGB")
+        buf = io.BytesIO()
+        preview.save(buf, format="JPEG", quality=82)
+        return buf.getvalue()
+
+
+def send_history_image(filename, *, preview=False):
     image_path = (INSPECTION_HISTORY_IMAGE_DIR / filename).resolve()
     image_path.relative_to(INSPECTION_HISTORY_IMAGE_DIR.resolve())
     if not image_path.exists() or not image_path.is_file():
         raise FileNotFoundError(filename)
+    if preview and Image is not None:
+        stat = image_path.stat()
+        version = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+        try:
+            data = _preview_jpeg(image_path, version)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return send_image(image_path)
+        response = send_file(io.BytesIO(data), mimetype="image/jpeg", conditional=True,
+                             etag=f"thumb-768-{stat.st_ino:x}-{version}")
+        # 历史图片仍走登录校验。浏览器可按 ETag 重用，代理不得共享缓存。
+        response.headers["Cache-Control"] = "private, no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
     return send_image(image_path)
 
 
@@ -412,21 +468,39 @@ def create_review(data):
         raise ValueError("record_id required")
     if not any(record.get("id") == record_id for record in read_history_records(reverse=False)):
         raise KeyError(record_id)
-    corrected_labels = payload.get("correctedLabels") or []
+    corrected_labels = payload.get("correctedLabels", [])
     if isinstance(corrected_labels, str):
         corrected_labels = [part.strip() for part in re.split("[\n;\uFF1B,\uFF0C]", corrected_labels) if part.strip()]
+    if not isinstance(corrected_labels, list) or any(not isinstance(item, str) for item in corrected_labels):
+        raise ValueError("修正标签格式错误")
+    for field in ("acceptModelResult", "useForTraining"):
+        if payload.get(field) is not None and not isinstance(payload[field], bool):
+            raise ValueError("复核选项必须是布尔值")
+    for field, limit in (("correctedVerdict", 40), ("errorSource", 40), ("comment", 2000)):
+        value = payload.get(field, "")
+        if not isinstance(value, str) or len(value.strip()) > limit:
+            raise ValueError("复核意见格式错误或超长")
+    corrected_labels = list(dict.fromkeys(item.strip() for item in corrected_labels if item.strip()))
+    if len(corrected_labels) > 20 or any(len(item) > 120 for item in corrected_labels):
+        raise ValueError("修正标签最多 20 个，每个不超过 120 字")
+    accepted = payload.get("acceptModelResult")
+    correction = bool(corrected_labels or payload.get("correctedVerdict", "").strip())
+    if accepted is True and correction:
+        raise ValueError("确认原结果时不能同时提交修正结论或标签")
+    if accepted is None and not correction and not payload.get("comment", "").strip():
+        raise ValueError("请提供复核意见或确认结果")
     review = {
         "id": uuid.uuid4().hex[:12],
         "recordId": record_id,
         "createdAt": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
         "createdText": now_text(),
         "reviewer": _compact_text(payload.get("reviewer") or "\u4eba\u5de5\u590d\u6838", 80),
-        "acceptModelResult": payload.get("acceptModelResult") if isinstance(payload.get("acceptModelResult"), bool) else None,
+        "acceptModelResult": accepted,
         "correctedVerdict": _compact_text(payload.get("correctedVerdict"), 40),
-        "correctedLabels": [_compact_text(item, 120) for item in corrected_labels if _compact_text(item, 120)][:20],
+        "correctedLabels": corrected_labels,
         "errorSource": _compact_text(payload.get("errorSource"), 40),
         "comment": _compact_text(payload.get("comment"), 2000),
-        "useForTraining": bool(payload.get("useForTraining")),
+        "useForTraining": payload.get("useForTraining") is True,
     }
     INSPECTION_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     with INSPECTION_REVIEW_FILE.open("a", encoding="utf-8") as handle:

@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { fileToBase64 } from '@/api'
 
 const emit = defineEmits(['upload', 'remove'])
-defineProps({ fill: Boolean })
+defineProps({ fill: Boolean, locked: Boolean })
 
 const isDragging = ref(false)
 const preview = ref(null)
@@ -56,11 +56,11 @@ const removeImage = () => {
   emit('remove')
 }
 
-defineExpose({ clear: removeImage })
+defineExpose({ clear: removeImage, restore: image => { preview.value = image } })
 </script>
 
 <template>
-  <div class="uploader" :class="{ 'uploader--fill': fill }">
+  <div class="uploader" :class="{ 'uploader--fill': fill }" :inert="locked">
     <input
       ref="fileInput"
       type="file"
@@ -72,7 +72,7 @@ defineExpose({ clear: removeImage })
     <!-- 预览状态 -->
     <div v-if="preview" class="uploader__preview">
       <img :src="preview" alt="上传的图片" class="uploader__image" />
-      <button class="uploader__remove" @click="removeImage" title="移除图片">
+      <button v-if="!locked" class="uploader__remove" @click="removeImage" title="移除图片">
         <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
           <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" 
                 stroke-linecap="round" stroke-linejoin="round"/>

@@ -26,7 +26,11 @@ def inspection_history():
     page_size = as_int(request.args.get("page_size"), 12, 1, 80)
     verdict_filter = request.args.get("verdict", "")
     query = request.args.get("q", "")
-    return jsonify(list_history(page, page_size, verdict_filter, query))
+    review_status = request.args.get("review_status", "")
+    if review_status not in ("", "pending", "confirmed", "edited", "rejudged", "restored",
+                             "reviewed", "corrected"):
+        return jsonify({"error": "复核状态无效"}), 400
+    return jsonify(list_history(page, page_size, verdict_filter, query, review_status))
 
 
 @history_bp.delete("/history/inspections")
@@ -79,7 +83,11 @@ def create_inspection_report_revision(record_id):
 
 @history_bp.post("/history/inspections/<record_id>/reviews")
 def create_inspection_review(record_id):
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "复核请求格式错误"}), 400
+    user = g.current_user
+    payload["reviewer"] = user.get("displayName") or user.get("username") or user.get("id")
     payload["recordId"] = record_id
     try:
         return jsonify(create_review(payload))
@@ -100,7 +108,7 @@ def delete_inspection_review(review_id):
 @history_bp.get("/history/image/<path:filename>")
 def history_image(filename):
     try:
-        return send_history_image(filename)
+        return send_history_image(filename, preview=request.args.get("preview") == "1")
     except ValueError:
         return jsonify({"error": "image path is outside allowed history root"}), 403
     except FileNotFoundError:

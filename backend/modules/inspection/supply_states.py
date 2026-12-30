@@ -1,11 +1,19 @@
 """供水设备的状态读数。模型只定位和读图，按同一实例的证据决定能否提示异常。"""
+import json
 import re
 from collections import Counter
 from typing import NamedTuple
 
 from backend.modules.inspection.availability import invoke_required
-from backend.modules.inspection.image_evidence import candidate_regions, contains_detail, image_review_content
-from backend.modules.inspection.panel_lamps import lamp_strip
+from backend.modules.inspection.ceiling_focus import is_local_q4
+from backend.modules.inspection.image_evidence import (
+    candidate_regions, contains_detail, image_review_content, normalized_box, same_subject,
+)
+from backend.modules.inspection.panel_lamps import lamp_strip, lit_pair
+from backend.modules.inspection.panel_mode import (
+    bank_mode, lamp_states, mode_word, operation_pair, read_scale, selector_mode, single_lit_mode,
+    unrelated_strip, verified_pair,
+)
 from backend.modules.inspection.parser import extract_json_object
 from backend.modules.inspection.water_supply import MODE, VALVE
 
@@ -68,6 +76,11 @@ def valve_reading(row):
         pose, basis = indicator, "控制阀开度指示"
     if device == "lever_butterfly":
         axis, lever = row.get("axis"), row.get("lever")
+        tip = row.get("tip")
+        if tip not in (None, "", "unknown"):
+            expected = {"left": "horizontal", "right": "horizontal", "up": "vertical", "down": "vertical"}
+            if not isinstance(tip, str) or tip not in expected or expected[tip] != lever:
+                return None
         if all(v in ("horizontal", "vertical") for v in (axis, lever)):
             parallel = axis == lever
             if row.get("relation") != ("parallel" if parallel else "perpendicular"):
@@ -102,37 +115,33 @@ def mode_reading(row, strip=None):
         return None
     if row.get("service") not in ("normal", "unknown"):
         return None
+    operation = operation_pair(row)
+    if operation:
+        row = operation
+        if (row.get("pointer") not in (None, "unknown", "manual", "auto")
+                or (row.get("pointer_text") not in (None, "", "unknown", "未知")
+                    and not mode_word(row["pointer_text"]))):
+            return None
     modes = {}
-    lights = (row.get("manual_light"), row.get("auto_light"))
-    if strip and row.get("pointer") in ("manual", "auto"):
-        # 只有电源/运行灯的灯排不能否定另一个清晰的机械档位；仍保留亮灯冲突检查。
-        labels = row.get("lamp_labels")
-        if (isinstance(labels, list) and labels and all(isinstance(s, str) and s not in ("", "unknown")
-                and "手动" not in s and "自动" not in s for s in labels)):
-            strip = None
-    if strip:
-        # 文字交给视觉模型识别；亮度取原图灯芯。数量、顺序、标签有歧义则不拼接。
-        labels = row.get("lamp_labels")
-        manual, auto = row.get("manual_text"), row.get("auto_text")
-        centers = strip["centers"]
-        if (not isinstance(labels, list) or len(labels) != len(centers) or manual == auto
-                or labels.count(manual) != 1 or labels.count(auto) != 1):
-            return None
-        lights = (centers[labels.index(manual)], centers[labels.index(auto)])
-        if any(a != b and a in ("on", "off") for a, b in zip(
-                (row.get("manual_light"), row.get("auto_light")), lights)):
-            return None
-    if lights == ("on", "on"):
+    lights = lamp_states(row, strip)
+    if not lights or lights == ("on", "on"):
         return None
-    if (row.get("manual_text") in ("手动", "手动指示", "手动指示灯", "手动状态")
-            and row.get("auto_text") in ("自动", "自动指示", "自动指示灯", "自动状态")
+    if (mode_word(row.get("manual_text"), lamp=True) == "手动"
+            and mode_word(row.get("auto_text"), lamp=True) == "自动"
             and lights in (("on", "off"), ("off", "on"))):
         manual = lights[0] == "on"
-        modes[manual] = ("手动" if manual else "自动") + "指示灯亮，" + ("自动" if manual else "手动") + "指示灯灭"
+        lit, unlit = ("手动", "自动") if manual else ("自动", "手动")
+        lamp = "运行灯" if operation else "指示灯"
+        modes[manual] = f"{lit}{lamp}亮，{unlit}{lamp}灭"
+    # 即使模型没填指向枚举，档位原文与灯态相反也不能直接通过。
+    if modes and row.get("pointer") not in ("manual", "auto"):
+        word = mode_word(row.get("pointer_text"))
+        if word and (word == "手动") not in modes:
+            return None
     if row.get("pointer") in ("manual", "auto"):
         manual = row["pointer"] == "manual"
         label = "手动" if manual else "自动"
-        if row.get("pointer_text") not in (label, label+"档", label+"挡", label+"模式"):
+        if mode_word(row.get("pointer_text")) != label:
             return None
         if lights[1 if manual else 0] == "on":
             return None
@@ -140,6 +149,8 @@ def mode_reading(row, strip=None):
     if len(modes) != 1:
         return None
     manual, fact = next(iter(modes.items()))
+    if row.get("service") == "unknown" and fact.startswith("选择开关"):
+        return Reading("supported" if manual else "refuted", fact)
     return Reading("supported" if manual else "refuted", f"泵柜处于{'手动' if manual else '自动'}模式，{fact}")
 
 
@@ -155,6 +166,43 @@ def _expand(box):
     x1, y1, x2, y2 = box
     dx, dy = .45 * (x2-x1), .45 * (y2-y1)
     return [max(0, x1-dx), max(0, y1-dy), min(1, x2+dx), min(1, y2+dy)]
+
+
+def state_proposals(detections):
+    """清单漏项时只恢复取景点。候选不证明阀型、管路用途或开关状态。"""
+    anchor = normalized_box(detections.get("subjectBox"))
+    # UUID 路由只有类别，没有大框。仅纯管网场景允许用独立蝶阀框取景，状态仍须逐阀读图。
+    network = not anchor and detections.get("fieldTask") == "water_supply"
+    if (not anchor and not network) or detections.get("secondary"):
+        return []
+    rows = [r for r in candidate_regions(detections, limit=None)
+            if network or contains_detail(r["bbox"], anchor)]
+
+    def boxes(name, threshold):
+        return [r["bbox"] for r in rows if r["name"] == name and r["confidence"] >= threshold]
+
+    proposals = []
+    valves = boxes("消防供水设施/管网蝶阀", .7)
+    pipes = boxes("消防供水设施/消防给水管道", .65)
+    if network:
+        allowed = {"消防供水设施/管网蝶阀", "消防供水设施/消防给水管道", "湿式自动喷水灭火系统/配水管道"}
+        if not pipes or any(r["name"] not in allowed for r in rows if r["confidence"] >= .65):
+            return []
+    # 只提取与单只蝶阀相接的管段，不能用同一张图里另一根管道代替。
+    if 0 < len(valves) <= 3:
+        for i, valve in enumerate(valves):
+            if any(same_subject(valve, peer) or same_subject(peer, valve)
+                   for j, peer in enumerate(valves) if i != j):
+                continue
+            if network or any(same_subject(pipe, _expand(valve)) and not any(
+                    same_subject(pipe, _expand(peer)) for j, peer in enumerate(valves) if i != j)
+                   for pipe in pipes):
+                proposals.append(dict(part="控制阀", bbox=valve))
+    panels = boxes("消防供配电/消防设备控制柜", .65)
+    switches = boxes("消防供水设施/水泵控制柜/手动自动状态转换开关", .75)
+    if len(panels) == 1 and switches and all(contains_detail(s, panels[0]) for s in switches):
+        proposals.append(dict(part="控制柜", bbox=panels[0]))
+    return proposals
 
 
 def _small_valve(target):
@@ -210,59 +258,83 @@ def selector_crops(targets, detections):
         x, y, x2, y2 = boxes[0]
         w, h = x2-x, y2-y
         left, top, right, bottom = panels[key]
-        crops.append({"part": key+" 转换开关细节", "bbox": [
+        crops.append({"part": key+" 转换开关细节", "selector": boxes[0], "bbox": [
             max(x-w, left), max(y-1.35*h, top), min(x2+w, right), min(y2+.4*h, bottom)]})
     return crops
 
 
+SELECTOR_PROMPT = """只读同一个泵柜的转换开关。第一张含刻度牌、刻字与开关；第二张是相同开关的近景。
+先逐字抄录从左到右的实际档位，保留停止或0，未知位置写unknown。标题不是各档刻字。不能套用常见排序。
+再观察旋钮上随动的三角标或指针，判断尖端从轴心指向哪一档（不是握柄方向、固定圆点、反光或螺钉）。
+若档位文字模糊、指向不明或二者无法对应，clear=false；不要推断运行状态。
+只返回JSON：{"marks":["左档","中档","右档"],"marker":"triangle|needle|unknown","position":"left|center|right|unknown","pointer_text":"所指单个档位原文或unknown","clear":false}"""
+
+
 def _retry_selector(model, image, review, items, strips, extra, usage):
-    """只补读一处尚未判明的旋钮。档位、指向和模式必须一一对应，不覆盖第一次相反的证据。"""
-    if len(extra) != 1 or not isinstance(items, list) or review.get("captureContext") != "onsite":
+    """逐柜补读，不跨柜合并证据。已读明的灯态不追加推理，每图最多两次补读。"""
+    if not extra or not isinstance(items, list) or review.get("captureContext") != "onsite":
         return
-    detail = extra[0]
-    key = detail["part"].split()[0]
-    candidates = [item for item in items if isinstance(item, dict) and item.get("id") == key]
-    if len(candidates) != 1:
-        return
-    row = candidates[0]
-    if (row.get("device") != "pump_panel" or row.get("service") not in ("normal","unknown")
-            or row.get("pointer") not in (None,"unknown") or key in strips
-            or "on" in (row.get("manual_light"), row.get("auto_light")) or mode_reading(row)):
-        return
-    prompt = (
-        "只读取转换开关。按左至右抄录开关对应的实际档位文字，保留中间停止位。"
-        "只看白色三角尖端或明确指针相对轴心指向的档位，不用握柄、螺钉、固定红点、电源灯或标题代替。"
-        "看不清对应关系就填unknown，不能按常见顺序猜测。"
-        '只返回JSON：{"marks":["左档文字","中档文字","右档文字"],'
-        '"position":"left|center|right|unknown","pointer_text":"指向的档位原文",'
-        '"marker":"triangle|needle|unknown","clear":false}'
-    )
-    content = image_review_content(image, prompt, {"supplyRegions":[detail]}, close_up=True,
-                                   checks=[{"components":[detail["part"]]}])
-    if len(content) < 4:
-        return
-    answer = invoke_required(model, [{"role":"user","content":content}])
-    for k, v in (answer.usage or {}).items():
-        if isinstance(v, (int, float)):
-            usage[k] = usage.get(k,0) + v
-    read = extract_json_object(answer.content)
-    if not isinstance(read, dict):
-        return
-    review["selectorRead"] = {"id":key, "bbox":detail["bbox"], "initial":dict(row), "raw":read}
-    marks, position = read.get("marks"), read.get("position")
-    if (read.get("clear") is not True or read.get("marker") not in ("triangle","needle")
-            or not isinstance(marks, list) or len(marks) not in (2,3)
-            or not all(isinstance(s,str) for s in marks)
-            or marks.count("手动") != 1 or marks.count("自动") != 1
-            or position not in ("left","right")
-            or (len(marks)==3 and marks[1] not in ("停","停止","0","断开"))):
-        return
-    label = marks[0 if position=="left" else -1]
-    if read.get("pointer_text") == label and row.get("pointer_text") in (None, "", "unknown", label):
-        row.update(clear=True, pointer="manual" if label=="手动" else "auto", pointer_text=label)
+    reads = {}
+    for detail in extra:
+        key = detail["part"].split()[0]
+        rows = [r for r in items if isinstance(r, dict) and r.get("id") == key]
+        if len(rows) != 1 or key in reads:
+            continue
+        row, strip = rows[0], strips.get(key)
+        if (row.get("device") != "pump_panel" or row.get("service") not in ("normal", "unknown")
+                or (strip and not unrelated_strip(row.get("lamp_labels"), strip))
+                or "on" in (row.get("manual_light"), row.get("auto_light"))):
+            continue
+        # 先封存首读，只有独立近景与首读不矛盾时才放行；超预算也不绕过。
+        initial = dict(row)
+        row["clear"] = False
+        if len(reads) >= 2:
+            review.setdefault("selectorSkipped", {})[key] = "view_budget"
+            continue
+        # 全图与柜体已由首轮确认。这里两张局部取自同一开关，顺序固定为刻字、旋钮。
+        x, y, right, bottom = switch = detail.get("selector", detail["bbox"])
+        dx, dy = right-x, bottom-y
+        left, top, xmax, ymax = detail["bbox"]
+        tight = [max(left, x-.35*dx), max(top, y-.5*dy),
+                 min(xmax, right+.35*dx), min(ymax, bottom+.15*dy)]
+        views = [dict(name="刻度牌", bbox=tight), dict(name="旋钮", bbox=switch)]
+        parts = image_review_content(image, "", {}, views=views, close_up=True)
+        crops = [p for p in parts[1:] if p["type"] == "image_url"]
+        audit = reads[key] = {"id":key, "bbox":tight, "selector":switch, "initial":initial}
+        if len(crops) != 2:
+            audit["reason"] = "missing_crops"
+            continue
+        answer = invoke_required(model, [{"role":"user", "content":[
+            {"type":"text", "text":SELECTOR_PROMPT}, *crops]}])
+        for k, v in (answer.usage or {}).items():
+            if isinstance(v, (int, float)):
+                usage[k] = usage.get(k, 0) + v
+        read = audit["raw"] = extract_json_object(answer.content)
+        if not isinstance(read, dict):
+            audit["reason"] = "invalid_response"
+            continue
+        mode, reason = read_scale(read)
+        if not mode:
+            if reason == "stop_position" and (row.get("pointer") in ("manual", "auto")
+                                              or mode_word(row.get("pointer_text"))):
+                reason = "conflicting_pointer"
+            audit["reason"] = reason
+            continue
+        label = "手动" if mode == "manual" else "自动"
+        prior_text = row.get("pointer_text")
+        if (row.get("pointer") not in (None, "", "unknown", mode)
+                or (prior_text not in (None, "", "unknown", "未知") and mode_word(prior_text) != label)):
+            audit["reason"] = "conflicting_pointer"
+            continue
+        row.update(clear=True, pointer=mode, pointer_text=label)
+        audit["result"] = mode
+    if reads:
+        review["selectorReads"] = reads
+        if len(reads) == 1:
+            review["selectorRead"] = next(iter(reads.values()))
 
 
-def read_states(model, image, detections):
+def read_states(model, image, detections, *, retry=False):
     """只读取已定位部位。此阶段不读写主报告，可与外观核验同时执行。"""
     targets = {f"T{i}": r for i, r in enumerate(detections["supplyRegions"], 1)
                if r["part"] in STATE_PARTS.values()}
@@ -270,6 +342,10 @@ def read_states(model, image, detections):
         return
     parts = {r["part"] for r in targets.values()}
     prompts = [text for part, text in (("控制阀", VALVE_PROMPT), ("控制柜", MODE_PROMPT)) if part in parts]
+    field_valves = detections.get("fieldTask") == "water_supply" and "控制阀" in parts
+    if field_valves:
+        prompts.append("区分扇形定位齿盘与封闭蜗轮箱。沿法兰两端看本阀管轴，沿转轴到长柄自由端看柄向。"
+                       "多根立管逐根读，勿把法兰横边当手柄。每个编号仅返回一项，单行完整 JSON。")
     small = any(_small_valve(t) for t in targets.values())
     if small:
         ids = "、".join(key for key, target in targets.items() if _small_valve(target))
@@ -305,29 +381,200 @@ def read_states(model, image, detections):
                 crops.append({"part":key+" 连接走向", "bbox":_expand(_expand(_detail_box(target)))})
         prompts.append("连接走向图与同编号近景为同一个阀。沿管道核对是否连接泵与供水管网，"
                        "有明确测试、泄水、压力表支路证据才填drain，去向不明填unknown。")
-    prompt = "\n".join(prompts) + '\n只返回JSON {"items":[{"id":"T1",其余字段按上述要求填写}]}。每个原图目标各一行，id照抄T编号。'
+    prompt = "\n".join(prompts)
+    if not (retry or detections.get("stateProposals")):
+        prompt += '\n只返回JSON {"items":[{"id":"T1",其余字段按上述要求填写}]}。每个原图目标各一行，id照抄T编号。'
     content = image_review_content(image, prompt, {"supplyRegions": crops}, close_up=True,
                                    checks=[{"components": [r["part"] for r in crops]}])
-    if small:
+    if small and not (retry or detections.get("stateProposals")):
         content.append({"type":"text", "text":f"仅远景阀 {ids} 要输出tip，其他编号按各自字段。只返回items的JSON。"})
-    answer = invoke_required(model, [{"role":"user", "content":content}])
+    if retry or detections.get("stateProposals"):
+        names = "、".join(targets)
+        tail = (f"严格返回 JSON 对象，items 为数组。只读这 {len(targets)} 个编号：{names}。id 仅填原编号，不带部件名称。"
+                "局部图是同一目标的放大，不重复编号。不确定仍返回该编号并填 clear=false。")
+        if detections.get("stateProposals"):
+            tail += ("候选可能不是目标。仅当确认是现场管网控制阀或消防泵控制柜才读状态，"
+                     "不能确认时 device=unknown。除 items 外，顶层另填 capture_context："
+                     "已安装现场 onsite，产品展示 product，其他 unknown。")
+        content.append({"type": "text", "text": tail})
+    answer = invoke_required(model, [{"role":"user", "content":content}],
+                             response_format={"type": "json_object"} if field_valves else None)
     return targets, strips, extra, answer
 
 
-def review_states(model, image, review, usage, detections, *, pending=None):
-    """汇合后才校验读数，避免后台任务修改同一份证据或重复计算 token。"""
-    batch = pending.result() if pending is not None else read_states(
-        model, image, {**detections, "supplyRegions": review["supplyRegions"]})
-    if batch is None:
+def _check_lit_pair(model, image, review, usage, targets, items, strips):
+    # 多柜同框不猜灯与柜的对应关系；每图最多再看一次，两张图均不提供首读答案。
+    cabinets = [k for k, t in targets.items() if t["part"] == "控制柜"]
+    if len(cabinets) != 1 or strips or review.get("captureContext") != "onsite" or not isinstance(items, list):
         return
-    targets, strips, extra, answer = batch
+    key = cabinets[0]
+    rows = [r for r in items if isinstance(r, dict) and r.get("id") == key]
+    if len(rows) != 1 or not single_lit_mode(rows[0]):
+        return
+    boxes = lit_pair(image, targets[key]["bbox"])
+    if not boxes:
+        return
+    views = [dict(name="灯位", bbox=b) for b in boxes]
+    crops = [p for p in image_review_content(image, "", views=views, close_up=True)[2:] if p["type"] == "image_url"]
+    if len(crops) != 2:
+        return
+    prompt = ("按图片顺序逐字读出两盏灯正上方各自的完整标签。只看灯芯是否发光，忽略外圈颜色。"
+              "不猜测用途。反光、看不清或标签与灯不对应填unknown，clear为false。只返回JSON："
+              '{"labels":["原文1","原文2"],"centers":["on|off|unknown","on|off|unknown"],"clear":true}')
+    answer = invoke_required(model, [{"role":"user", "content":[{"type":"text", "text":prompt}, *crops]}])
+    for k, v in (answer.usage or {}).items():
+        if isinstance(v, (int, float)):
+            usage[k] = usage.get(k, 0) + v
+    read = extract_json_object(answer.content)
+    mode = verified_pair(rows[0], read)
+    review["lampPairRead"] = {"id": key, "boxes": boxes, "raw": read, "result": mode}
+    return {key: mode} if mode else None
+
+
+BANK_PROMPT = """只核验一个旋钮。先看完整档位牌，再看转轴上的三角标记及其尖端。
+从左至右逐一抄录三个档位，保留每个泵号及#号；选中档位逐字抄为pointer_text。
+严禁按手柄长端、按钮颜色、邻近开关推断指向。无三个清晰档位、标记与刻度无法对应时选unknown。
+只返回JSON：{"marks":["左档原文","中档原文","右档原文"],"marker":"triangle|needle|unknown",
+"position":"left|center|right|unknown","pointer_text":"指向的档位原文","clear":false}"""
+
+
+def _paired_selectors(model, image, review, targets, detections, items, strips, usage):
+    """双开关分别读数、与首轮两组铭牌交叉核对。只在两组同向且无冲突时汇总。"""
+    panels = [k for k, v in targets.items() if v["part"] == "控制柜"]
+    if len(panels) != 1 or panels[0] in strips or not isinstance(items, list) or review.get("captureContext") != "onsite":
+        return
+    key = panels[0]
+    rows = [r for r in items if isinstance(r, dict) and r.get("id") == key]
+    if len(rows) != 1 or rows[0].get("device") != "pump_panel":
+        return
+    row = rows[0]
+    pointer, caption = row.get("pointer"), row.get("pointer_text")
+    # 远景填了挡位但 clear=false 只是线索，不能阻止两只开关分别取证。
+    hinted = pointer not in (None, "unknown") or caption not in (None, "", "unknown")
+    if row.get("clear") is True or "on" in (row.get("manual_light"), row.get("auto_light")):
+        return
+    if hinted and (row.get("clear") is not False or pointer not in ("manual", "auto")
+                   or row.get("service") not in ("normal", "unknown")
+                   or mode_word(caption) != ("手动" if pointer == "manual" else "自动")):
+        return
+    owner = targets[key]["bbox"]
+    boxes = sorted(r["bbox"] for r in candidate_regions(detections)
+                   if r["name"] == "消防供水设施/水泵控制柜/手动自动状态转换开关"
+                   and r["confidence"] >= .65 and contains_detail(r["bbox"], owner))
+    if len(boxes) != 2 or boxes[0][2] >= boxes[1][0] or min(b[3] for b in boxes) <= max(b[1] for b in boxes):
+        return
+    if any(min((r-x)*detections.get("imageWidth", 0), (b-y)*detections.get("imageHeight", 0)) < 48
+           for x, y, r, b in boxes):
+        return
+    audit = review["bankSelectors"] = {"target": key, "initial": dict(row), "reads": []}
+    modes, ids = set(), set()
+    for x, y, r, b in boxes:
+        dx, dy = r-x, b-y
+        plate = [max(owner[0], x-.3*dx), max(owner[1], y-.55*dy),
+                 min(owner[2], r+.3*dx), min(owner[3], b+.15*dy)]
+        views = [{"name": "档位牌", "bbox": plate}, {"name": "旋钮", "bbox": [x,y,r,b]}]
+        windows = []
+        parts = image_review_content(image, "", views=views, close_up=True, shown=windows)
+        crops = [p for p in parts[1:] if p["type"] == "image_url"]
+        if len(crops) != 2:
+            audit["reason"] = "missing_crop"
+            return
+        response = invoke_required(model, [{"role": "user", "content": [
+            *crops, {"type": "text", "text": BANK_PROMPT}]}])
+        for k, v in (response.usage or {}).items():
+            if isinstance(v, (float, int)):
+                usage[k] = usage.get(k, 0) + v
+        raw = extract_json_object(response.content)
+        audit["reads"].append({"windows": windows, "raw": raw})
+        read = bank_mode(raw)
+        if not read or ids.intersection(read[1]):
+            audit["reason"] = "ambiguous_scale"
+            return
+        modes.add(read[0])
+        ids.update(read[1])
+    text = str(row.get("manual_text", "")) + str(row.get("auto_text", ""))
+    reported = set(re.findall(r"([1-9]\d?)\s*[#号]", text))
+    if hinted and modes != {pointer}:
+        audit["reason"] = "conflicting_pointer"
+        return
+    if reported and reported != ids:
+        audit["reason"] = "mixed_or_unmatched"
+        return
+    if hinted or not reported or len(modes) != 1:
+        # 全柜灯字不一定包含泵号。保留两块铭牌与各自的位置，交给独立取景复读。
+        audit.update(reason="needs_bank_confirmation", boxes=boxes)
+        return
+    mode = modes.pop()
+    audit["position"] = mode
+    if row.get("service") not in ("normal", "unknown"):
+        audit["reason"] = "service_not_confirmed"
+        return
+    row.update(clear=True, pointer=mode, pointer_text="手动" if mode == "manual" else "自动")
+
+
+def _state_reply(batch, usage, *, local_q4):
+    targets, _, _, answer = batch
     for k, v in (answer.usage or {}).items():
         if isinstance(v, (float, int)):
             usage[k] = usage.get(k, 0) + v
     data = extract_json_object(answer.content)
     items = data.get("items") if isinstance(data, dict) else None
+    if local_q4:
+        # 部分回答直接返回整个数组，或照抄了“编号 部件名”。只接受精确对应的编号，禁止按顺序分配。
+        if items is None:
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (answer.content or "").strip())
+            try:
+                rows = json.loads(raw)
+                if isinstance(rows, list):
+                    items = rows
+            except ValueError:
+                pass
+        if isinstance(items, list):
+            names = {key + " " + target["part"]: key for key, target in targets.items()}
+            items = [dict(row, id=names[row["id"]]) if isinstance(row, dict)
+                     and isinstance(row.get("id"), str) and row["id"] in names else row for row in items]
+    counts = Counter(row["id"] for row in (items if isinstance(items, list) else [])
+                     if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] in targets)
+    receipt = dict(expected=len(targets), matched=sum(n == 1 for n in counts.values()),
+                   missing=[k for k in targets if not counts[k]],
+                   duplicate=[k for k, n in counts.items() if n > 1])
+    if data is None and not isinstance(items, list):
+        receipt["reason"] = "invalid_json"
+    elif not isinstance(items, list):
+        receipt["reason"] = "missing_items"
+    elif not counts:
+        receipt["reason"] = "no_target_ids"
+    return items, (data or {}).get("capture_context"), receipt
+
+
+def review_states(model, image, review, usage, detections, *, pending=None):
+    """汇合后才校验读数，避免后台任务修改同一份证据或重复计算 token。"""
+    batch = pending.result() if pending is not None else read_states(
+        model, image, detections if detections.get("stateProposals")
+        else {**detections, "supplyRegions": review["supplyRegions"]})
+    if batch is None:
+        return
+    local_q4 = is_local_q4(model)
+    items, context, receipt = _state_reply(batch, usage, local_q4=local_q4)
+    review["stateReceipts"] = [receipt]
+    proposed = bool(detections.get("stateProposals"))
+    # 仅整批结构失效时补一次。有效的未知、重复编号、矛盾读数都不能重试到满意为止。
+    if (receipt.get("reason") and local_q4 and not proposed
+            and review["captureContext"] == "onsite" and not review.get("error")):
+        batch = read_states(model, image, {**detections, "supplyRegions": review["supplyRegions"]}, retry=True)
+        items, context, receipt = _state_reply(batch, usage, local_q4=local_q4)
+        review["stateReceipts"].append(receipt)
+    targets, strips, extra, _ = batch
+    if proposed:
+        review["stateProposals"] = list(targets.values())
+        review["captureContext"] = context if context in ("onsite", "product") else "unknown"
+        if review["captureContext"] != "onsite":
+            record_state_readings(review, targets, items, strips)
+            return
     _retry_selector(model, image, review, items, strips, extra, usage)
-    record_state_readings(review, targets, items, strips)
+    _paired_selectors(model, image, review, targets, detections, items, strips, usage)
+    pairs = _check_lit_pair(model, image, review, usage, targets, items, strips)
+    record_state_readings(review, targets, items, strips, pairs)
 
 
 def _confirmed_plate(review, targets, key, text):
@@ -346,7 +593,7 @@ def _confirmed_plate(review, targets, key, text):
     return signs == {text}
 
 
-def record_state_readings(review, targets, items, strips):
+def record_state_readings(review, targets, items, strips, pairs=None):
     """用已定位的目标及独立读数判定；相同来源可重放，不重复调用模型。"""
     rows = [r for r in (items if isinstance(items, list) else [])
             if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"] in targets]
@@ -370,6 +617,10 @@ def record_state_readings(review, targets, items, strips):
                         local_pose, reading = reading.text, None
                 else:
                     reading = valve_reading(row) if label == VALVE else mode_reading(row, strips.get(key))
+                    mode = (pairs or {}).get(key)
+                    if label == MODE and not reading and mode and mode == single_lit_mode(row) and not strips:
+                        reading = Reading("supported" if mode == "手动" else "refuted",
+                                          f"泵柜{mode}指示灯亮，面板指示为{mode}模式")
             if (reading and reading.state == "supported" and _small_valve(target) and reading.plate
                     and not _confirmed_plate(review, targets, key, reading.plate)):
                 # 保留读到的姿态，不能将未证实的冲突反过来当作正常。
@@ -383,6 +634,9 @@ def record_state_readings(review, targets, items, strips):
         if not readings:
             continue
         state = reconcile(readings.values())
+        # 补检只覆盖被定位到的目标，不能把局部正常推成全组已排除。
+        if state == "refuted" and review.get("stateProposals"):
+            state = "uncertain"
         refs = []
         for key, reading in readings.items():
             if not reading or (state == "supported" and reading.state != state):
@@ -408,4 +662,7 @@ def record_state_readings(review, targets, items, strips):
             if counts:
                 detail = "、".join(f"{n} 处小阀外观呈{pose}" for pose, n in counts.items())
                 review.setdefault("suggestions", []).append(detail + "，请另行核对主管阀位。")
-        review["checks"].append(dict(label=label, state=state, evidence_ids=refs))
+        check = dict(label=label, state=state, evidence_ids=refs)
+        if state == "supported" and review.get("stateProposals"):
+            check["evidenceBasis"] = "proposal_risk"
+        review["checks"].append(check)

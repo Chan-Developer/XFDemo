@@ -8,7 +8,11 @@ from backend.modules.inspection.availability import (
     LOCAL, REVIEW, heartbeat, invoke_required, missing_configuration, require_configuration, require_ready,
 )
 from backend.modules.inspection.facility_checks import EXTENDED_TYPES
-from backend.modules.inspection.evidence_gate import review_image_evidence
+from backend.modules.inspection.evidence_gate import (
+    review_auxiliary, review_conflicting_door, review_image_evidence, review_untyped_door,
+)
+from backend.modules.inspection.evidence_summary import render_evidence
+from backend.modules.inspection.image_evidence import image_session
 from backend.modules.inspection.messages import (
     apply_bend_review,
     apply_missing_equipment_visibility_review,
@@ -38,7 +42,7 @@ from backend.modules.inspection.postprocess import enforce_report_scope, guarded
 from backend.config.settings import get_settings
 from backend.modules.inspection.trace import build_trace_summary, trace_stage
 from backend.modules.inspection.registry import get_branch
-from backend.modules.inspection.intent import resolve_intent
+from backend.modules.inspection.intent import identity_conflict_note, resolve_intent
 from backend.modules.inspection.router import detect_required as run_yolo_detection
 from backend.modules.inspection.router import resolve_yolo_route, route_trace_payload
 from backend.modules.inspection.types import InspectionState, Settings
@@ -58,7 +62,13 @@ UNKNOWN_REPORT = """一、检测结论：无法判断
 请重新拍摄消防设施主体及其关键部位，确保设备轮廓、标识和组件清晰可见。"""
 
 
-TRACE_VERSION = "image-evidence-v11.2"
+TRACE_VERSION = "image-evidence-v15.5"
+
+
+def _report_status(review):
+    # 展示结论与页面一致；评测依然区分明确判定、疑似与未决。
+    verdict = review["verdict"]
+    return {"verdict": review.get("screening", {}).get("result", verdict), "evidenceVerdict": verdict}
 
 
 def expected_scope_for_branch(branch_key: str, task: str) -> str:
@@ -153,6 +163,7 @@ class InspectionAgent:
             "task": (data or {}).get("task", ""),
         })
 
+    @image_session()
     def invoke(
         self,
         data: dict[str, Any],
@@ -176,7 +187,6 @@ class InspectionAgent:
             label="检测任务已准备",
             elapsedMs=int((time.perf_counter() - pipeline_started) * 1000),
         )
-        # 做路由
         intent, yolo_result, route_meta = resolve_yolo_route(
             image,
             progress_callback=progress_callback,
@@ -188,7 +198,7 @@ class InspectionAgent:
                 stage="route_review",
                 status="running",
                 label="正在确认消防设施类型",
-                detail="目标检测证据不足或存在冲突，正在根据原图确认主体设备",
+                detail="正在结合原图与组件位置选择检查任务",
             )
             stage_started = time.perf_counter()
             reviewed_intent, review_meta = resolve_intent(
@@ -201,7 +211,8 @@ class InspectionAgent:
                 stage_started,
                 status="ok" if reviewed_intent.inspection_type != "unknown" else "warn",
                 inspectionType=reviewed_intent.inspection_type,
-                confidence=reviewed_intent.confidence,
+                **({"taskId": review_meta["taskId"]} if review_meta.get("taskId")
+                   else {"confidence": reviewed_intent.confidence}),
                 evidence=reviewed_intent.evidence,
                 grounding=review_meta.get("grounding", {}),
                 conflict=review_meta.get("conflict", {}),
@@ -212,6 +223,7 @@ class InspectionAgent:
             if reviewed_intent.inspection_type != "unknown":
                 route_meta["subjectBox"] = review_meta.get("grounding", {}).get("bbox")
                 intent = reviewed_intent
+                field_task = review_meta.get("fieldTask")
                 if intent.inspection_type in EXTENDED_TYPES:
                     raw = route_meta["unifiedResult"]
                     emit_progress(progress_callback, stage="route_review", status="complete", label=f"已确认{intent.display_name}")
@@ -219,8 +231,11 @@ class InspectionAgent:
                     description_started = time.perf_counter()
                     structured, report, evidence_review, description_usage = review_image_evidence(
                         self.evidence_model, image, intent.inspection_type, intent.display_name,
-                        "", {**raw, "subjectBox": route_meta.get("subjectBox")},
+                        "", {**raw, "subjectBox": route_meta.get("subjectBox"), "fieldTask": field_task,
+                             "visualRetry": review_meta.get("grounding", {}).get("source") == "visual_retry"},
                         secondary=review_meta.get("secondary"),
+                        component_review=True,
+                        hardware_detector=run_yolo_detection,
                         parallel_states=self.local_review,
                     )
                     usage = {key: route_review_usage.get(key, 0) + description_usage.get(key, 0)
@@ -230,14 +245,21 @@ class InspectionAgent:
                                               status="warn" if evidence_review["verdict"] == "无法判断" or evidence_review["uncertain"] else "ok",
                                               evidenceReview=evidence_review))
                     emit_progress(progress_callback, stage="analysis", status="complete", label="设施专项核验完成")
-                    return {**prepared, "inspection_type": intent.inspection_type,
-                            "inspection_name": intent.display_name, "task": "facility_checks",
+                    final_type, final_name = intent.inspection_type, intent.display_name
+                    if evidence_review.get("panelReview", {}).get("kind") == "station":
+                        final_type = evidence_review["checkPlan"]["branch"]
+                        final_name = evidence_review["checkPlan"]["scope"]
+                    return {**prepared, "inspection_type": final_type,
+                            "inspection_name": final_name, "task": "facility_checks",
                             "raw_report": report, "structured_report": structured, "report": report,
                             "usage": usage, "yolo": raw,
-                            "trace": {"version": TRACE_VERSION, "inspectionType": intent.inspection_type,
-                                      "inspectionName": intent.display_name, "stages": stages,
-                                      "summary": {"final": {"scope": evidence_review.get("checkPlan", {}).get("scope", intent.display_name),
-                                                            "verdict": evidence_review["verdict"],
+                            "trace": {"version": ("image-evidence-v15.6-valve-observation"
+                                                   if final_type == "wet_alarm_valve" and "valvePositions" in evidence_review
+                                                   else TRACE_VERSION), "inspectionType": final_type,
+                                      "inspectionName": final_name, "stages": stages,
+                                      "summary": {"totalDurationMs": int((time.perf_counter()-pipeline_started)*1000),
+                                                  "final": {"scope": evidence_review.get("checkPlan", {}).get("scope", intent.display_name),
+                                                            **_report_status(evidence_review),
                                                             "labels": evidence_review["labels"]}},
                                       "weights": raw.get("weights")}}
                 yolo_result, reviewed_task = _probe_for_intent(
@@ -263,13 +285,51 @@ class InspectionAgent:
                 prepared["inspection_type"] = "unknown"
                 prepared["inspection_name"] = "无法判断"
                 prepared["intent"] = route_trace_payload(intent, route_meta)
+                note = identity_conflict_note(review_meta)
+                raw = route_meta.get("unifiedResult") or {}
+                start = time.perf_counter()
+                extra, cost = None, {}
+                if raw and review_meta.get("error") == "unresolved_facility_conflict":
+                    extra, cost = review_conflicting_door(self.evidence_model, image, raw, review_meta)
+                elif raw and review_meta.get("doorCandidate"):
+                    extra, cost = review_untyped_door(self.evidence_model, image, raw, review_meta, run_yolo_detection)
+                elif raw and not review_meta.get("taskId") and not note and not review_meta.get("conflict") and not review_meta.get("error"):
+                    extra, cost = review_auxiliary(self.evidence_model, image, raw)
+                if cost:
+                    route_review_usage = merge_usage(route_review_usage, cost)
+                if extra:
+                    plan = extra["checkPlan"]
+                    if extra.get("hardwareReview") and not plan["scope"]:
+                        stages.append(trace_stage("component_review", "门框局部核验", start, status="warn",
+                                                  usage=cost, hardwareReview=extra["hardwareReview"]))
+                    elif (extra.get("closerDetail") or extra.get("hardwareReview")
+                            or any(r["state"] != "skipped" for r in extra["components"])):
+                        stages.append(trace_stage("component_review", "附件外观核验", start,
+                                                  status="ok" if plan["scope"] else "warn",
+                                                  usage=cost, evidenceReview=extra))
+                    if plan["scope"]:
+                        structured, report = render_evidence(extra, plan["scope"])
+                        final = dict(scope=plan["scope"], **_report_status(extra), labels=extra["labels"])
+                        trace = dict(version=TRACE_VERSION, inspectionType=plan["branch"],
+                                     inspectionName=plan["scope"], stages=stages, weights=raw.get("weights"),
+                                     summary={"final": final, "usage": route_review_usage})
+                        emit_progress(progress_callback, stage="report", status="complete", label="附件外观核验完成")
+                        return {**prepared, "inspection_type": plan["branch"], "inspection_name": plan["scope"],
+                                "task": "facility_checks", "raw_report": report, "report": report,
+                                "structured_report": structured, "trace": trace, "usage": route_review_usage,
+                                "yolo": raw}
+                report = UNKNOWN_REPORT
+                if note:
+                    report = (f"一、检测结论：无法判断\n{note['reason']}\n\n"
+                              f"二、涉及法律法规\n未引用具体条款。\n\n三、整改建议\n{note['advice']}")
                 trace = {
                     "version": TRACE_VERSION,
                     "inspectionType": "unknown",
                     "inspectionName": "无法判断",
                     "stages": stages,
                     "summary": {
-                        "result": "图像证据不足，未进入任何专业检测分支",
+                        "result": note["reason"] if note else "图像证据不足，未进入任何专业检测分支",
+                        "totalDurationMs": sum(s.get("durationMs", 0) for s in stages),
                         "usage": route_review_usage,
                     },
                 }
@@ -278,15 +338,15 @@ class InspectionAgent:
                     stage="route_review",
                     status="complete",
                     label="当前图片无法确认检测对象",
-                    detail="未进入室内消火栓、室外消火栓或灭火器报告分支",
+                    detail=note["reason"] if note else "未确认设施类型，未判定设备状态。",
                     elapsedMs=review_meta.get("latencyMs", 0),
                 )
                 return {
                     **prepared,
                     "task": "unknown",
-                    "raw_report": UNKNOWN_REPORT,
-                    "structured_report": UNKNOWN_REPORT,
-                    "report": UNKNOWN_REPORT,
+                    "raw_report": report,
+                    "structured_report": report,
+                    "report": report,
                     "usage": route_review_usage,
                     "yolo": route_meta.get("unifiedResult", yolo_result),
                     "trace": trace,
@@ -694,6 +754,8 @@ class InspectionAgent:
             self.evidence_model, prepared["image"], branch.key, expected_scope,
             final_report, {**route_meta.get("unifiedResult", yolo_result), "subjectBox": route_meta.get("subjectBox")},
             detail_model=self.model,
+            component_review=True,
+            hardware_detector=run_yolo_detection if branch.key == "indoor_hydrant" else None,
         )
         usage = merge_usage(usage, evidence_usage)
         stages.append(trace_stage(
@@ -708,6 +770,7 @@ class InspectionAgent:
             "stages": stages,
             "summary": build_trace_summary(raw_report, final_report, yolo_result, stages),
         }
+        trace["summary"]["final"].update(_report_status(evidence_review))
         emit_progress(
             progress_callback,
             stage="report",

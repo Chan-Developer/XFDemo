@@ -26,7 +26,7 @@ from graphs.inspection import (
 
 app = Flask(__name__)
 
-DATASET_ROOT = Path("/data/clj/data/xfLLM").resolve()
+DATASET_ROOT = Path(__file__).resolve().parents[3] / "data"
 ULTRA_STRICT_DIR = DATASET_ROOT / "training_data" / "20260630_hydrant_auto_visible_reasoning_v5_ultra_strict_cleaned"
 DATASET_FILES = {
     "train": ULTRA_STRICT_DIR / "train.jsonl",
@@ -35,7 +35,7 @@ DATASET_FILES = {
     "quarantine": ULTRA_STRICT_DIR / "quarantine_all_flagged.jsonl",
 }
 
-PROJECT_ROOT = Path("/data/clj/Project/XFDemo").resolve()
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 HISTORY_DIR = PROJECT_ROOT / "logs" / "inspection_history"
 HISTORY_IMAGE_DIR = HISTORY_DIR / "images"
 HISTORY_FILE = HISTORY_DIR / "records.jsonl"

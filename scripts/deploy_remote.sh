@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <user@host> [remote_dir]" >&2
+if [[ $# -lt 2 ]]; then
+  echo "Usage: $0 <user@host> <remote_dir>" >&2
   exit 1
 fi
 
 REMOTE_HOST="$1"
-REMOTE_DIR="${2:-/data/clj/Project/XFDemo/deploy}"
+REMOTE_DIR="${2:?Please specify the remote deploy directory}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"

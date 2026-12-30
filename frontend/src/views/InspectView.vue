@@ -1,15 +1,14 @@
 <script setup>
-import { ref, computed, onBeforeUnmount } from 'vue'
-import { Pencil } from 'lucide-vue-next'
-import { createInspectionRevision, inspectFireStream } from '@/api'
+import { ref, computed, onBeforeUnmount, onMounted } from 'vue'
+import { ClipboardCheck } from 'lucide-vue-next'
+import { submitInspection, fetchInspectionTask, dismissInspection, fileToBase64 } from '@/api'
+import { useReportReview, reviewLabel } from '@/components/report/review'
+import { createRequestId } from '@/api/requestId'
 import ImageUploader from '@/components/ImageUploader.vue'
 import ModelHeartbeat from '@/components/ModelHeartbeat.vue'
 import LoadingSpinner from '@/components/LoadingSpinner.vue'
 import ReportEditor from '@/components/report/ReportEditor.vue'
 import ReportViewer from '@/components/report/ReportViewer.vue'
-
-// 固定的检测提示语
-const FIXED_QUERY = '请帮我判断这张图片里面的消防栓存在的异常'
 
 const imageBase64 = ref('')
 const imageName = ref('')
@@ -22,34 +21,22 @@ const traceResult = ref(null)
 const progressEvents = ref([])
 const abortController = ref(null)
 const historyRecord = ref(null)
-const editingReport = ref(false)
-const revisionSaving = ref(false)
-const revisionError = ref('')
-const revisionMessage = ref('')
-const STREAM_RENDER_INTERVAL = 120
-let streamedResult = ''
-let streamRenderTimer = null
-
-const cancelStreamRender = () => {
-  if (streamRenderTimer !== null) {
-    window.clearTimeout(streamRenderTimer)
-    streamRenderTimer = null
-  }
-}
-
-const scheduleStreamRender = () => {
-  if (streamRenderTimer !== null) return
-
-  streamRenderTimer = window.setTimeout(() => {
-    result.value = streamedResult
-    streamRenderTimer = null
-  }, STREAM_RENDER_INTERVAL)
-}
+const {
+  revisionRecord: editingReport, revisionSaving, revisionError, revisionMessage, openReview, closeReview, saveReportRevision
+} = useReportReview((id, state) => {
+  if (historyRecord.value?.id !== id) return
+  historyRecord.value = { ...historyRecord.value, ...state }
+  result.value = state.effectiveResponse
+})
+const restoring = ref(true)
+let taskId = ''
+let retryTimer
+let disposed = false
 
 const heartbeat = ref(null)
 const modelBlocked = ref(false)
 const canSubmit = computed(() => {
-  return imageBase64.value && !isLoading.value && !modelBlocked.value
+  return imageBase64.value && !restoring.value && !isLoading.value && !modelBlocked.value && !editingReport.value
 })
 
 const traceStages = computed(() => traceResult.value?.stages || [])
@@ -62,7 +49,7 @@ const progressStages = [
   { id: 'specialist', label: '核验关键隐患', hint: '按需执行针对性校验', optional: true },
   { id: 'report', label: '生成检测报告', hint: '汇总标签、证据与建议' }
 ]
-const latestProgress = computed(() => progressEvents.value.at(-1) || {
+const latestProgress = computed(() => progressEvents.value[progressEvents.value.length - 1] || {
   stage: 'prepare',
   status: 'running',
   label: '正在建立检测任务',
@@ -113,7 +100,7 @@ const stageMainText = (stage) => {
 }
 
 const handleImageUpload = (base64, fileName) => {
-  abortActiveRequest()
+  forgetTask()
   imageBase64.value = base64
   imageName.value = fileName
   // 清除之前的结果
@@ -122,13 +109,11 @@ const handleImageUpload = (base64, fileName) => {
   traceResult.value = null
   progressEvents.value = []
   historyRecord.value = null
-  editingReport.value = false
-  revisionError.value = ''
   revisionMessage.value = ''
 }
 
 const handleImageRemove = () => {
-  abortActiveRequest()
+  forgetTask()
   activePane.value = 'image'
   imageBase64.value = ''
   imageName.value = ''
@@ -137,22 +122,81 @@ const handleImageRemove = () => {
   traceResult.value = null
   progressEvents.value = []
   historyRecord.value = null
-  editingReport.value = false
-  revisionError.value = ''
   revisionMessage.value = ''
 }
 
-const abortActiveRequest = () => {
+function forgetTask() {
+  if (taskId) dismissInspection(taskId).catch(() => {})
+  taskId = ''
+  clearTimeout(retryTimer)
   abortController.value?.abort()
-  abortController.value = null
-  cancelStreamRender()
-  streamedResult = ''
 }
+
+function failed(message) {
+  restoring.value = false
+  isLoading.value = false
+  error.value = message
+  heartbeat.value?.refresh()
+}
+
+// 页面只恢复自己的任务。刷新和离开只停止订阅，不取消服务端的检测。
+async function resumeTask(key = 'current', attempt = 0) {
+  if (disposed) return
+  const controller = new AbortController()
+  abortController.value = controller
+  try {
+    const { task } = await fetchInspectionTask(key, !imageBase64.value, controller.signal)
+    if (disposed || controller.signal.aborted) return
+    restoring.value = false
+    if (!task) {
+      isLoading.value = false
+      return
+    }
+    taskId = task.id
+    imageName.value = task.imageName
+    progressEvents.value = task.progress.map(item => ({
+      ...item, stage: item.stage === 'route_review' ? 'route' : item.stage
+    }))
+    if (task.image) {
+      imageBase64.value = task.image
+      uploader.value?.restore(task.image)
+    }
+    if (task.status === 'failed') {
+      activePane.value = 'report'
+      return failed(task.error || '检测失败，请重试')
+    }
+    if (task.status === 'done') {
+      const record = task.history
+      historyRecord.value = record
+      result.value = record.effectiveResponse || record.response
+      traceResult.value = record.trace
+      activePane.value = 'report'
+      isLoading.value = false
+      if (!imageBase64.value && record.imageUrl) {
+        uploader.value?.restore(record.imageUrl)
+        // 回看使用原图地址，仅在用户再次检测时读取完整图片。
+        imageBase64.value = record.imageUrl
+      }
+      return
+    }
+    if (!isLoading.value) activePane.value = 'report'
+    isLoading.value = true
+    if (task.status === 'queued') progressEvents.value = [{ stage: 'prepare', status: 'running', label: '排队中' }]
+    retryTimer = setTimeout(() => resumeTask(task.id), 1600)
+  } catch (err) {
+    if (disposed || controller.signal.aborted) return
+    if (attempt >= 4 || [401, 403, 404].includes(err.status)) {
+      return failed(err.status === 404 ? '该记录已删除或过期' : '任务连接中断，请刷新查看进度')
+    }
+    if (key !== 'current') progressEvents.value.push({ stage: 'prepare', label: '正在重新连接任务' })
+    retryTimer = setTimeout(() => resumeTask(key, attempt + 1), 2500)
+  }
+}
+
+onMounted(() => resumeTask())
 
 const handleSubmit = async () => {
   if (!canSubmit.value) return
-
-  abortActiveRequest()
   isLoading.value = true
   activePane.value = 'report'
   error.value = ''
@@ -160,47 +204,25 @@ const handleSubmit = async () => {
   traceResult.value = null
   progressEvents.value = []
   historyRecord.value = null
-  editingReport.value = false
-  revisionError.value = ''
   revisionMessage.value = ''
-  streamedResult = ''
-  const controller = new AbortController()
-  abortController.value = controller
-
   try {
-    const res = await inspectFireStream({
-      query: FIXED_QUERY,
-      image: imageBase64.value,
-      signal: controller.signal,
-      onChunk: (delta) => {
-        streamedResult += delta
-        scheduleStreamRender()
-      },
-      onProgress: (payload) => {
-        progressEvents.value.push(payload)
-      }
-    })
-
-    cancelStreamRender()
-    result.value = res.response
-    traceResult.value = res.trace || null
-    historyRecord.value = res.history || null
-    if (historyRecord.value?.effectiveResponse) {
-      result.value = historyRecord.value.effectiveResponse
+    let image = imageBase64.value
+    if (!image.startsWith('data:')) {
+      const url = new URL(image, window.location.origin)
+      if (url.origin !== window.location.origin) throw new Error('图片地址不可用')
+      const response = await fetch(url, { credentials: 'same-origin' })
+      if (!response.ok) throw new Error('原图已不可用，请重新上传')
+      image = await fileToBase64(await response.blob())
     }
+    const { id } = await submitInspection(image, imageName.value, createRequestId())
+    if (!disposed) await resumeTask(id)
   } catch (err) {
-    if (err.name === 'AbortError') {
-      return
+    if (disposed) return
+    if (err.status === 409) {
+      imageBase64.value = ''
+      return resumeTask()
     }
-
-    cancelStreamRender()
-    heartbeat.value?.refresh()
-    error.value = err.message || '检测失败，请重试'
-  } finally {
-    if (abortController.value === controller) {
-      abortController.value = null
-    }
-    isLoading.value = false
+    failed(err.message || '检测失败，请重试')
   }
 }
 
@@ -213,46 +235,11 @@ const modelReportDocument = computed(() => (
 const latestRevisionId = computed(() => (
   historyRecord.value?.reportRevisionSummary?.latest?.id || ''
 ))
-const hasReportCorrection = computed(() => (
-  Boolean(historyRecord.value?.reportRevisionSummary?.hasCorrection)
-))
-
-const openReportEditor = () => {
-  if (!historyRecord.value?.id || !currentReportDocument.value) return
-  revisionError.value = ''
-  revisionMessage.value = ''
-  editingReport.value = true
-}
-
-const closeReportEditor = () => {
-  if (revisionSaving.value) return
-  revisionError.value = ''
-  editingReport.value = false
-}
-
-const saveReportRevision = async (payload) => {
-  if (!historyRecord.value?.id) return
-  revisionSaving.value = true
-  revisionError.value = ''
-  revisionMessage.value = ''
-  try {
-    const saved = await createInspectionRevision(historyRecord.value.id, payload)
-    historyRecord.value = {
-      ...historyRecord.value,
-      ...saved
-    }
-    result.value = saved.effectiveResponse || result.value
-    editingReport.value = false
-    revisionMessage.value = `人工修订 v${saved.revision?.version || ''} 已保存`
-  } catch (err) {
-    revisionError.value = err.message || '保存人工修订失败'
-  } finally {
-    revisionSaving.value = false
-  }
-}
 
 onBeforeUnmount(() => {
-  abortActiveRequest()
+  disposed = true
+  clearTimeout(retryTimer)
+  abortController.value?.abort()
 })
 </script>
 
@@ -287,6 +274,7 @@ onBeforeUnmount(() => {
             </h2>
             <ImageUploader
               ref="uploader"
+              :locked="restoring || isLoading || !!editingReport"
               fill
               @upload="handleImageUpload"
               @remove="handleImageRemove"
@@ -314,6 +302,7 @@ onBeforeUnmount(() => {
 
             <button
               v-if="result || error"
+              :disabled="!!editingReport"
               class="btn btn-secondary btn-lg"
               @click="uploader.clear()"
             >
@@ -338,10 +327,10 @@ onBeforeUnmount(() => {
                 v-if="result && historyRecord?.id && !isLoading && !editingReport"
                 class="inspect__edit-report"
                 type="button"
-                @click="openReportEditor"
+                @click="openReview(historyRecord)"
               >
-                <Pencil :size="17" />
-                人工修订
+                <ClipboardCheck :size="17" />
+                人工复核
               </button>
             </div>
 
@@ -371,7 +360,7 @@ onBeforeUnmount(() => {
                 :saving="revisionSaving"
                 :error="revisionError"
                 @save="saveReportRevision"
-                @cancel="closeReportEditor"
+                @cancel="closeReview"
               />
               <ReportViewer
                 v-else-if="result"
@@ -380,7 +369,7 @@ onBeforeUnmount(() => {
                 :image-name="imageName"
                 :document="currentReportDocument"
                 :text="result"
-                :revised="hasReportCorrection"
+                :review-status="reviewLabel(historyRecord?.reportRevisionSummary)"
               />
               <div v-if="false && traceResult" class="inspect__trace-card">
                 <div class="inspect__trace-head">
@@ -797,7 +786,7 @@ onBeforeUnmount(() => {
   background: transparent;
 }
 
-.inspect__editor :deep(.report-editor__segments) {
+.inspect__editor :deep(.report-editor__fields .report-editor__segments) {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
@@ -807,7 +796,7 @@ onBeforeUnmount(() => {
 }
 
 @container report (width < 480px) {
-  .inspect__editor :deep(.report-editor__segments) {
+  .inspect__editor :deep(.report-editor__fields .report-editor__segments) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .inspect__editor :deep(.report-editor__button) {

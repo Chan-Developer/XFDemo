@@ -50,11 +50,13 @@ class QwenClient:
         return any(item.id == self.model for item in client.models.list().data)
 
     def _params(self, messages: list[dict[str, Any]], stream: bool) -> dict[str, Any]:
+        qwen4 = self.settings.local_review and self.model in ("Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B")
         if self.settings.local_review:
-            # 32K 上下文为文本和输出留余量，多图共享预算，单图可保留 4096 x 3072。
+            # Qwen4 的隔离试验先用 16K 上下文。只调整推理副本，不动原图与测量坐标。
             count = sum(p.get("type") == "image_url" for m in messages
                         if isinstance(m.get("content"), list) for p in m["content"])
-            pixels = min(4096 * 3072, 20_000_000 // max(1, count))
+            budget = 8_000_000 if qwen4 else 20_000_000
+            pixels = min(4096 * 3072, budget // max(1, count))
             messages = [
                 {**m, "content": [_fit_image(p, pixels) for p in m["content"]]}
                 if isinstance(m.get("content"), list) else m for m in messages
@@ -67,15 +69,20 @@ class QwenClient:
             "top_p": self.settings.top_p,
             "max_tokens": self.settings.max_tokens,
         }
-        if any(key in self.base_url for key in ("dashscope", "aliyun", "maas.aliyuncs")):
+        if qwen4:
+            params["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        elif any(key in self.base_url for key in ("dashscope", "aliyun", "maas.aliyuncs")):
             params["extra_body"] = {
                 "enable_thinking": self.settings.enable_thinking,
                 "thinking_budget": self.settings.thinking_budget,
             }
         return params
 
-    def invoke(self, messages: list[dict[str, Any]]) -> ModelResult:
-        completion = self.client.chat.completions.create(**self._params(messages, stream=False))
+    def invoke(self, messages: list[dict[str, Any]], *, response_format=None) -> ModelResult:
+        params = self._params(messages, stream=False)
+        if response_format is not None:
+            params["response_format"] = response_format
+        completion = self.client.chat.completions.create(**params)
         message = completion.choices[0].message if completion.choices else None
         return ModelResult(
             content=(getattr(message, "content", "") if message else "") or "",

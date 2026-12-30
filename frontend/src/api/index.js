@@ -39,6 +39,12 @@ export const fetchCurrentUser = () => api.get('/auth/me')
 
 export const fetchInspectionStatus = signal => api.get('/inspection/status', { signal, timeout: 8000 })
 
+export const submitInspection = (image, imageName, requestId) =>
+  api.post('/inspection/tasks', { image, imageName, requestId })
+export const fetchInspectionTask = (key = 'current', preview = false, signal) =>
+  api.get('/inspection/tasks/' + key, { params: { preview: preview ? 1 : 0 }, signal, timeout: 12000 })
+export const dismissInspection = key => api.delete('/inspection/tasks/' + key)
+
 /**
  * 消防安全检测
  * @param {Object} params
@@ -191,9 +197,12 @@ const normalizeRecordMedia = (payload) => ({
     ...record,
     imageUrl: resolveMediaUrl(record.imageUrl),
     yoloImageUrl: resolveMediaUrl(record.yoloImageUrl),
-    previewImageUrl: resolveMediaUrl(record.imageUrl)
+    previewImageUrl: resolveMediaUrl(record.previewImageUrl || record.imageUrl)
   }))
 })
+
+export const fetchDatasetCatalog = () => api.get('/dataset/catalog')
+export const fetchLegacyOverview = () => api.get('/dataset/ultra-strict/overview')
 
 export const fetchUltraStrictSamples = async (params = {}) => {
   const payload = await api.get(`/dataset/ultra-strict/samples?${buildSearch(params)}`)

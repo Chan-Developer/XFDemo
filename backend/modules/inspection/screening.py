@@ -1,7 +1,10 @@
 """将已通过核验的隐患和保养建议分开。建议不改变判定，不凭设施名生成法规。"""
 import re
+from backend.modules.inspection.component_catalog import BY_NAME
 from backend.modules.inspection.facility_checks import PIN, WIRING
 from backend.modules.inspection.labels import OUTDOOR_ACCESS, OUTDOOR_BODY
+from backend.modules.inspection.labels import OUTDOOR_BURIED
+from backend.modules.inspection.facility_checks import SEQUENCER
 from backend.modules.inspection.water_supply import RULES as SUPPLY_RULES, VALVE, MODE
 
 from backend.modules.inspection.image_evidence import normalized_box, same_subject
@@ -21,6 +24,7 @@ DESCRIPTIONS = {
     PIN: "灭火器压把处疑似缺少保险销。",
     WIRING: "应急灯具接线处疑似存在未受保护的线路。",
     VALVE: "供水控制阀疑似关闭或与挂牌要求不符。",
+    "报警管路阀门关闭": "报警管路阀门疑似关闭。",
     MODE: "泵柜显示手动模式，需核实是否为检修或试验工况。",
     "室内消火栓无消防水枪": "消火栓箱内疑似缺少消防水枪。",
     "室内消火栓无消防水带": "消火栓箱内疑似缺少消防水带。",
@@ -36,6 +40,8 @@ DESCRIPTIONS = {
 
 # 一项核实的问题对应一条建议，不将同一大类的其他缺陷拼入报告。
 GUIDANCE = {
+    OUTDOOR_BURIED: (ACCESS, "现场核实栓体与地面高度、出水口周围的连接空间。"),
+    SEQUENCER: (CONFIG, "结合门体构造核实顺序器的配置和安装情况。"),
     PIN: (CONFIG, "请维保人员核对该灭火器的保险装置。"),
     WIRING: ("线路保护异常", "请维保人员核实接线处和保护管槽的连续性。"),
     "室内消火栓无消防水枪": (CONFIG, "补齐消防水枪，核对存放位置。"),
@@ -92,7 +98,7 @@ def maintenance_notes(review, branch, subject_box):
               and re.search(r"箱内.{0,6}(堆放|堆有|放有).{0,8}(杂物|纸箱|垃圾|塑料瓶)", text)
               and not re.search("未见|没有|未堆|无杂物", text)):
             notes["storage"] = "清理箱内杂物，保持器材取用空间。"
-        elif (branch == "water_pump_connector" and fact["kind"] == "reading"
+        elif (branch == "water_pump_connector" and not review.get("signDetail") and fact["kind"] == "reading"
               and fact["readable"] and fact["coverage_complete"] and "标志" in text
               and not re.search("模糊|不清|不全|反光|遮挡", text)):
             fields = re.findall(r"(?:未标明|未标注|未注明)(供水系统|供水范围|额定压力)", text)
@@ -106,6 +112,7 @@ PARTS = {
     "室内消火栓无消防水枪": "消防水枪",
     "室内消火栓消防接口缺失": "消防接口",
     "室内消火栓手轮缺失": "手轮",
+    "室内消火栓箱门缺失": "箱门",
 }
 
 
@@ -135,6 +142,12 @@ def checked_scope(review):
     return ""
 
 
+SURFACE_GUIDANCE = {
+    COVER: ("探测器疑似有防尘罩，尚不能排除原装外壳。", "请侧拍罩沿与进烟孔。"),
+    SPRINKLER: ("喷头疑有涂覆，尚未确认附着物。", "请近拍支架、感温元件和溅水盘齿隙。"),
+}
+
+
 def screening_result(review, scope, facts):
     facility = "室内消火栓系统" if scope in {"内部组件", "箱体外观"} else scope
     findings = []
@@ -143,14 +156,50 @@ def screening_result(review, scope, facts):
             continue
         label = check["label"]
         category, action = GUIDANCE[label]
+        if "positionIds" in check and "valvePositions" in review:
+            # 关联读数中，supported 的 evidence_ids 只含同阀复读一致的关位。
+            # positionIds 还包括邻阀和方向线索，不能拿来列明确项。
+            targets = {p["id"]: p for p in review["fieldTargets"]}
+            readings = {o["id"]: o["text"] for o in review["observations"]}
+            for ref in check["evidence_ids"]:
+                valve = targets[ref]
+                group = f"第{valve['group']}组" if valve.get("group") else ""
+                findings.append(dict(
+                    label=label, category="明确关位", level="confirmed", source="field",
+                    description=readings[ref].rstrip("。") + "。", detail="",
+                    action=f"请现场核对{group}{valve['name']}的规定阀位和关闭原因。",
+                    evidenceIds=[ref], bbox=valve["bbox"],
+                ))
+            continue
         # 只引用这条隐患自己的证据，保留部位和状态，不能把未核实的观察混入正文。
         evidence = list(dict.fromkeys(facts[k] for k in check["evidence_ids"] if facts.get(k)))
         detail = "；".join(evidence[:2])
         description = DESCRIPTIONS.get(label, label + "。")
+        if check.get("evidenceBasis") == "surface_risk" and label in SURFACE_GUIDANCE:
+            description, action = SURFACE_GUIDANCE[label]
+        if label == "报警管路阀门关闭" and check.get("evidenceBasis") == "projection_risk":
+            description = "报警管路阀门疑似关闭，尚无直接阀位读数。"
+            action = "请从侧面核对同一阀门的阀柄、阀轴及两端接管。"
+        if label == COVER and check.get("evidenceBasis") == "cover_risk":
+            description = "点型探测器疑似仍有防尘罩。"
+            action = "请从侧面核对罩沿与进烟孔的内外关系。"
+        if label == review.get("sceneDoor", {}).get("label") and "防火门" not in description:
+            description = "防火门：" + description
+        if label == PIN and not detail and check["evidence_ids"]:
+            detail = "压把销孔可见，未见保险销穿入"
         if label == VALVE and detail:
             description = "阀位与挂牌不符。" if "挂牌为" in detail else "供水控制阀疑似关闭，请核对规定阀位。"
         findings.append(dict(label=label, category=category, description=description,
                              detail=detail + "。" if detail else "", action=action,
                              evidenceIds=check["evidence_ids"]))
+    for row in review.get("components", []):
+        if row["state"] != "defect":
+            continue
+        spec = BY_NAME[row["name"]]
+        findings.append(dict(label=row["label"], category="组件外观异常",
+                             description=f"{spec.title}疑似{row['detail']}。",
+                             detail=facts[row["evidenceId"]] + "。" if facts.get(row["evidenceId"]) else "",
+                             action=f"请现场核对{spec.area}的损伤情况。",
+                             evidenceIds=[row["evidenceId"]]))
     return {"facility": facility, "count": len(findings), "findings": findings,
             "notes": list(review.get("suggestions") or [])}

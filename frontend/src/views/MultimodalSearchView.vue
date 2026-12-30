@@ -45,10 +45,10 @@ const indexes = [
 ]
 
 const modelPaths = [
-  '/data/clj/models/multimodal/xf_clip_hydrant_demo_v1',
-  '/data/clj/models/multimodal/bge_m3_fire_regulation_demo',
-  '/data/clj/output/yolo/fire_hydrant_v3_20260707',
-  '/data/clj/models/multimodal/cross_rerank_hydrant_demo'
+  'models/multimodal/xf_clip_hydrant_demo_v1',
+  'models/multimodal/bge_m3_fire_regulation_demo',
+  'models/yolo',
+  'models/multimodal/cross_rerank_hydrant_demo'
 ]
 
 const demoResults = [
@@ -63,7 +63,7 @@ const demoResults = [
     image: '/demo-multimodal/internal-bend.jpg',
     summary: '红色供水软管在卷盘出口附近形成锐角弯折，局部受压，与当前查询高度相似。',
     tags: ['折弯严重', '内部组件', '高置信召回'],
-    source: '/data/clj/data/xfLLM/training_data/v5_YOLO/internal/images/val/val_xf_hydrant_auto_v3_000176.jpg',
+    source: 'examples/hydrant-1.jpg',
     boxes: [
       { label: '软管', x: 47, y: 6, w: 44, h: 28 },
       { label: '接口', x: 30, y: 50, w: 26, h: 28 },
@@ -82,7 +82,7 @@ const demoResults = [
     image: '/demo-multimodal/internal-missing.jpg',
     summary: '历史记录中保留了缺失类标签的复核过程，可用于纠正“组件相似但标签误判”的问题。',
     tags: ['缺失复核', '历史记录', '误判修正'],
-    source: '/data/clj/data/xfLLM/training_data/v5_YOLO/internal/images/train/train_xf_hydrant_auto_v3_000467.jpg',
+    source: 'examples/hydrant-2.jpg',
     boxes: [
       { label: '栓体', x: 42, y: 46, w: 28, h: 40 },
       { label: '手轮', x: 49, y: 38, w: 18, h: 12 },
@@ -101,7 +101,7 @@ const demoResults = [
     image: '/demo-multimodal/external-label.jpg',
     summary: '外观 YOLO 检出中文标识和箱门区域，铭牌区域模糊，适合作为外观证据参考。',
     tags: ['箱体外观', '标识', '铭牌模糊'],
-    source: '/data/clj/data/xfLLM/training_data/v5_YOLO/external/images/val/val_xf_hydrant_auto_v3_001040.jpg',
+    source: 'examples/hydrant-3.jpg',
     boxes: [
       { label: '箱门', x: 24, y: 12, w: 55, h: 70 },
       { label: '中文标识', x: 30, y: 18, w: 43, h: 16 },
@@ -120,7 +120,7 @@ const demoResults = [
     image: '/demo-multimodal/internal-review.jpg',
     summary: '水带和接口存在遮挡关系，适合展示“召回样例 + 局部证据框”的检索效果。',
     tags: ['遮挡场景', '接口定位', '训练样例'],
-    source: '/data/clj/data/xfLLM/training_data/v5_YOLO/internal/images/val/val_xf_hydrant_auto_v3_000114.jpg',
+    source: 'examples/hydrant-4.jpg',
     boxes: [
       { label: '水带', x: 15, y: 10, w: 62, h: 68 },
       { label: '接口', x: 38, y: 58, w: 24, h: 22 }
@@ -156,7 +156,7 @@ const demoResults = [
     image: '/demo-multimodal/external-label.jpg',
     summary: '召回历史报告中的外观标识、箱门状态和铭牌可辨识度描述，用于辅助生成整改说明。',
     tags: ['历史报告', '外观证据', '标识检查'],
-    source: '/data/clj/Project/XFDemo/backend/runtime/history/inspection/records.jsonl',
+    source: 'runtime/history/inspection/records.jsonl',
     boxes: [
       { label: '中文标识', x: 30, y: 18, w: 43, h: 16 },
       { label: '箱门', x: 24, y: 12, w: 55, h: 70 }

@@ -4,24 +4,25 @@ import base64
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 from backend.infrastructure.vision.unified import canonical_name
 
 from backend.config.paths import PROJECT_ROOT, YOLO_OUTPUT_ROOT, YOLO_TMP_DIR
-YOLO_PYTHON = Path(os.getenv("YOLO_PYTHON", "/home/user/miniforge3/envs/yolo_clj/bin/python")).resolve()
+YOLO_PYTHON = Path(os.getenv("YOLO_PYTHON", sys.executable)).resolve()
 YOLO_INFER_SCRIPT = Path(os.getenv("YOLO_INFER_SCRIPT", str(PROJECT_ROOT / "scripts" / "yolo_infer.py"))).resolve()
 DEFAULT_MODEL_DIR = YOLO_OUTPUT_ROOT
 INTERNAL_WEIGHTS = Path(os.getenv("YOLO_INTERNAL_WEIGHTS", str(DEFAULT_MODEL_DIR / "fire_hydrant_v3.pt"))).resolve()
 APPEARANCE_WEIGHTS = Path(os.getenv("YOLO_APPEARANCE_WEIGHTS", str(DEFAULT_MODEL_DIR / "fire_hydrant_exter_v3.pt"))).resolve()
 OUTDOOR_HYDRANT_WEIGHTS = Path(os.getenv(
     "YOLO_OUTDOOR_HYDRANT_WEIGHTS",
-    "/data/clj/output/yolo/20260723_yolo_outdoor_hydrant_v2/train/outdoor_hydrant_yolo11n/weights/best.pt",
+    str(DEFAULT_MODEL_DIR / "outdoor_hydrant.pt"),
 )).resolve()
 FIRE_EXTINGUISHER_WEIGHTS = Path(os.getenv(
     "YOLO_FIRE_EXTINGUISHER_WEIGHTS",
-    "/data/clj/output/yolo/20260723_yolo_fire_extinguisher_v2/train/fire_extinguisher_yolo11n/weights/best.pt",
+    str(DEFAULT_MODEL_DIR / "fire_extinguisher.pt"),
 )).resolve()
 CLASSES_FILE = Path(os.getenv("YOLO_CLASSES_FILE", str(DEFAULT_MODEL_DIR / "classes.json"))).resolve()
 DEFAULT_CONF = float(os.getenv("YOLO_CONF", "0.20"))
@@ -321,8 +322,10 @@ def compact_detections_for_prompt(detections: list[dict[str, Any]]) -> list[dict
         })
     return compact
 
-def run_yolo_detection(image: str | None, task: str = "auto") -> dict[str, Any]:
+def run_yolo_detection(image: str | None, task: str = "auto", *, review_size: int | None = None) -> dict[str, Any]:
     model_task = _normalize_model_task(task)
+    if review_size is not None and (model_task != "unified" or review_size != 1536):
+        raise ValueError("补检只支持统一组件模型的 1536 视野")
     weights = _weights_for_task(model_task)
     class_labels = _class_labels_for_task(model_task)
     if not _enabled():
@@ -340,7 +343,10 @@ def run_yolo_detection(image: str | None, task: str = "auto") -> dict[str, Any]:
             return _empty_result(False, "YOLO currently supports uploaded data-url images only", model_task)
         attempted_devices: list[str] = []
         failures: list[dict[str, Any]] = []
-        for device in _candidate_devices():
+        # 补检走独立 CPU 请求，避免切换常驻检测器的输入尺寸或重复占用显存。
+        devices = ["cpu"] if review_size else _candidate_devices()
+        size = int(os.getenv("YOLO_UNIFIED_IMGSZ", "1280")) if model_task == "unified" else DEFAULT_IMGSZ
+        for device in devices:
             attempted_devices.append(device)
             cmd = [
                 str(YOLO_PYTHON),
@@ -348,23 +354,29 @@ def run_yolo_detection(image: str | None, task: str = "auto") -> dict[str, Any]:
                 "--weights", str(weights),
                 "--image", str(temp_image),
                 "--conf", str(DEFAULT_CONF),
-                "--imgsz", str(int(os.getenv("YOLO_UNIFIED_IMGSZ", "1280")) if model_task == "unified" else DEFAULT_IMGSZ),
+                "--imgsz", str(review_size or size),
                 "--device", device,
             ]
             if model_task == "unified" and os.getenv("YOLO_DUAL_VIEW", "1") == "1":
                 cmd.append("--dual-view")
+            persistent = review_size is None and model_task == "unified" and os.getenv("XF_YOLO_WORKER") == "1"
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=DEFAULT_TIMEOUT, check=False)
-            except subprocess.TimeoutExpired:
+                if persistent:
+                    from backend.infrastructure.vision.yolo_worker import worker
+                    payload = worker.predict(cmd, DEFAULT_TIMEOUT)
+                else:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=DEFAULT_TIMEOUT, check=False)
+                    if proc.returncode:
+                        failures.append({"device": device, "returncode": proc.returncode, "stderr": (proc.stderr or "")[-2000:]})
+                        continue
+                    payload = _parse_stdout(proc.stdout)
+            except (subprocess.TimeoutExpired, TimeoutError):
                 failures.append({"device": device, "returncode": None, "stderr": "YOLO subprocess timeout"})
+                if persistent:
+                    break
                 continue
-            if proc.returncode != 0:
-                failures.append({"device": device, "returncode": proc.returncode, "stderr": (proc.stderr or "")[-2000:]})
-                continue
-            try:
-                payload = _parse_stdout(proc.stdout)
             except Exception as exc:
-                failures.append({"device": device, "returncode": proc.returncode, "stderr": str(exc)})
+                failures.append({"device": device, "returncode": None, "stderr": str(exc)})
                 continue
             detections = []
             for item in payload.get("detections") or []:
@@ -388,6 +400,7 @@ def run_yolo_detection(image: str | None, task: str = "auto") -> dict[str, Any]:
                 "classes": list(class_labels.values()),
                 "confThreshold": payload.get("confThreshold", DEFAULT_CONF),
                 "detectionMode": "dual_view" if "--dual-view" in cmd else "single_view",
+                "workerMode": "persistent" if persistent else "single",
                 "imgsz": payload.get("imgsz", DEFAULT_IMGSZ),
                 "device": device,
                 "attemptedDevices": attempted_devices,

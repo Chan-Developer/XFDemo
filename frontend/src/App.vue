@@ -5,11 +5,11 @@ import AppHeader from '@/components/AppHeader.vue'
 import AppFooter from '@/components/AppFooter.vue'
 
 const route = useRoute()
-const isInspect = computed(() => route.name === 'Inspect')
+const isWorkspace = computed(() => ['Inspect', 'History', 'Dataset'].includes(route.name))
 </script>
 
 <template>
-  <div class="app" :class="{ 'app--inspect': isInspect }">
+  <div class="app" :class="{ 'app--workspace': isWorkspace }">
     <AppHeader v-if="!route.meta.authLayout" class="app__header" />
     <main class="main" :class="{ 'main--auth': route.meta.authLayout }">
       <RouterView v-slot="{ Component }">
@@ -18,7 +18,7 @@ const isInspect = computed(() => route.name === 'Inspect')
         </Transition>
       </RouterView>
     </main>
-    <AppFooter v-if="!isInspect && route.path !== '/knowledge-graph' && !route.meta.authLayout" />
+    <AppFooter v-if="!isWorkspace && route.path !== '/knowledge-graph' && !route.meta.authLayout" />
   </div>
 </template>
 
@@ -37,20 +37,20 @@ const isInspect = computed(() => route.name === 'Inspect')
   display: flex;
 }
 
-/* 仅检测页占满可视区，导航实际高度由布局扣除，不依赖固定偏移量。 */
-.app--inspect {
+/* 工作区由导航和剩余视口组成，不依赖固定偏移量。 */
+.app--workspace {
   height: 100vh;
   height: 100dvh;
   min-height: 0;
   overflow: clip;
 }
 
-.app--inspect .app__header {
+.app--workspace .app__header {
   position: relative;
   flex-shrink: 0;
 }
 
-.app--inspect .main {
+.app--workspace .main {
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   min-height: 0;

@@ -34,10 +34,12 @@ defineProps({
   border-radius: 50%;
   border: 3px solid var(--color-primary-subtle);
   border-top-color: var(--color-primary);
-  animation: spin 0.85s linear infinite;
-  backface-visibility: hidden;
-  transform: translateZ(0);
-  will-change: transform;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .spinner__ring {
+    animation: spin 0.85s linear infinite;
+  }
 }
 
 .spinner--sm .spinner__ring {
@@ -67,6 +69,9 @@ defineProps({
 }
 
 @keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
   to {
     transform: rotate(360deg);
   }

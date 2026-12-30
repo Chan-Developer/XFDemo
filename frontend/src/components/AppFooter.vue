@@ -1,5 +1,6 @@
 <script setup>
 import { Activity, ShieldCheck } from 'lucide-vue-next'
+import { canViewDataset } from '@/stores/auth'
 
 const currentYear = new Date().getFullYear()
 </script>
@@ -18,7 +19,7 @@ const currentYear = new Date().getFullYear()
       <nav class="footer__nav" aria-label="页脚导航">
         <router-link to="/inspect">智能检测</router-link>
         <router-link to="/history">检测历史</router-link>
-        <router-link to="/dataset">数据集</router-link>
+        <router-link v-if="canViewDataset" to="/dataset">数据集</router-link>
         <router-link to="/">首页</router-link>
       </nav>
 

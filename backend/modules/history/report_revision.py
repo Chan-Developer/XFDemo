@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from backend.config.paths import INSPECTION_HISTORY_DIR
 from backend.modules.history.report_document import (
+    FIELD_LIMITS,
     VERDICT_LABELS,
     changed_report_fields,
     default_review_note,
@@ -100,6 +101,7 @@ def _screening_view(record: dict[str, Any], verdict: str) -> dict[str, Any] | No
             continue
         if not data.get("facility") or data.get("result") != VERDICT_LABELS[verdict]:
             return None
+        linked = "valvePositions" in (stage.get("evidenceReview") or {})
         items = data.get("findings") or []
         fields = ("category", "description", "detail", "action")
         if not isinstance(items, list) or (verdict == "suspected") != bool(items):
@@ -109,8 +111,12 @@ def _screening_view(record: dict[str, Any], verdict: str) -> dict[str, Any] | No
             return None
         return {
             "facility": data["facility"],
-            "findings": [{k: item[k] for k in fields} for item in items],
+            "findings": [{**{k: item[k] for k in fields},
+                          **({"level": item["level"]} if item.get("level") == "suspected" or (linked and item.get("level") == "confirmed") else {})}
+                         for item in items],
             "notes": data.get("notes", []),
+            **({"scene": data["scene"]} if linked and items and isinstance(data.get("scene"), str) and data["scene"] else {}),
+            **({"basis": data["basis"]} if isinstance(data.get("basis"), str) and data["basis"] else {}),
         }
     return None
 
@@ -130,6 +136,20 @@ def report_revision_state(
         latest.get("document") if latest else model_document
     )
     changed_from_model = changed_report_fields(model_document, effective_document)
+    status = "pending" if not latest else ("corrected" if changed_from_model else "reviewed")
+    # 本次操作与生效稿的来源是两回事：确认已修订的版本，不会把它变回模型原稿。
+    if not latest:
+        kind = "pending"
+    elif "verdict" in changed_from_model:
+        kind = "rejudged"
+    elif changed_from_model:
+        kind = "edited"
+    elif latest.get("action") == "restore" or latest.get("changedFields"):
+        kind = "restored"
+    else:
+        kind = "confirmed"
+    findings_changed = bool({"verdict", "conclusion"}.intersection(changed_from_model))
+    effective_response = render_report_document(effective_document)
     # 展示数据不写回修订稿、不参与哈希。改判、改正文或改建议后以人工原文为准。
     screening = _screening_view(record, model_document["verdict"])
     if screening:
@@ -138,15 +158,23 @@ def report_revision_state(
             effective_document["screening"] = screening
     return {
         "modelReportDocument": model_document,
+        "modelVerdict": VERDICT_LABELS[model_document["verdict"]],
+        "verdict": VERDICT_LABELS[effective_document["verdict"]],
+        "labels": [] if findings_changed else record.get("labels") or [],
+        "suspectedLabels": [] if findings_changed else record.get("suspectedLabels") or [],
         "modelResponse": record.get("response") or render_report_document(model_document),
         "effectiveReportDocument": effective_document,
-        "effectiveResponse": render_report_document(effective_document),
+        "effectiveResponse": effective_response,
+        "responseExcerpt": effective_response[:500],
         "reportRevisions": record_revisions,
         "reportRevisionSummary": {
+            "status": status,
+            "kind": kind,
             "count": len(record_revisions),
             "latest": latest,
             "hasReview": bool(record_revisions),
             "hasCorrection": bool(changed_from_model),
+            "findingsChanged": findings_changed,
         },
         "reviewNote": str((latest or {}).get("reviewNote") or ""),
     }
@@ -157,14 +185,29 @@ def create_report_revision(
     payload: dict[str, Any] | None,
     editor: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    request_data = payload or {}
+    if not isinstance(payload, dict):
+        raise ValueError("复核请求格式错误")
+    request_data = payload
     record_id = str(record.get("id") or "")
     if not record_id:
         raise ValueError("检测记录 ID 不能为空")
 
     model_document = _model_document(record)
-    revised_document = normalize_report_document(request_data.get("document"))
-    review_note = str(request_data.get("reviewNote") or "").strip()[:2000]
+    action = request_data.get("action")
+    if action not in (None, "confirm", "correct", "restore"):
+        raise ValueError("复核操作无效")
+    document = request_data.get("document")
+    if not isinstance(document, dict) or not isinstance(document.get("verdict"), str):
+        raise ValueError("请提交完整的复核报告")
+    for field, limit in FIELD_LIMITS.items():
+        text = document.get(field)
+        if not isinstance(text, str) or len(text.replace("\r\n", "\n").strip()) > limit:
+            raise ValueError(f"报告各项应为不超过 {limit} 字的文本")
+    revised_document = normalize_report_document(document)
+    review_note = request_data.get("reviewNote", "")
+    if not isinstance(review_note, str) or len(review_note.strip()) > 2000:
+        raise ValueError("复核说明应为不超过 2000 字的文本")
+    review_note = review_note.strip()
     requested_base = str(request_data.get("baseRevisionId") or "")
 
     with _REVISION_LOCK:
@@ -183,15 +226,22 @@ def create_report_revision(
             latest.get("document") if latest else model_document
         )
         changed_fields = changed_report_fields(previous_document, revised_document)
-        if not changed_fields and not review_note:
-            raise ValueError("报告内容没有变化，请填写复核说明或修改报告")
-
         changed_from_model = changed_report_fields(model_document, revised_document)
+        if action is None:  # 兼容旧版只传文档和说明的客户端。
+            if not changed_fields and not review_note:
+                raise ValueError("报告内容没有变化，请填写复核说明或修改报告")
+            action = "confirm" if not changed_fields else "correct"
+        if action == "confirm" and changed_fields:
+            raise ValueError("确认当前报告不能修改正文或结论")
+        if action == "correct" and not changed_fields:
+            raise ValueError("未修改报告，请选择确认当前报告")
+        if action == "restore" and (changed_from_model or not changed_fields):
+            raise ValueError("恢复操作必须还原模型原始报告")
+        if action == "correct" and not changed_from_model:
+            action = "restore"
         if not review_note:
-            review_note = default_review_note(
-                model_document,
-                revised_document,
-                changed_from_model,
+            review_note = "已恢复模型原始报告。" if action == "restore" else default_review_note(
+                previous_document, revised_document, changed_fields, first=latest is None,
             )
 
         created_at = _now()
@@ -203,6 +253,7 @@ def create_report_revision(
             "createdAt": created_at.isoformat(),
             "createdText": created_at.strftime("%Y-%m-%d %H:%M:%S"),
             "editor": _editor_payload(editor),
+            "action": action,
             "changedFields": changed_fields,
             "changedFromModel": changed_from_model,
             "reviewNote": review_note,

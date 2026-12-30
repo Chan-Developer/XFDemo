@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { LogOut, Menu, ShieldCheck, UserRound, X } from 'lucide-vue-next'
-import { authActions, authState } from '@/stores/auth'
+import { authActions, authState, canViewDataset } from '@/stores/auth'
 
 const route = useRoute()
 const router = useRouter()
@@ -11,15 +11,15 @@ const moreOpen = ref(false)
 const accountOpen = ref(false)
 const mobileOpen = ref(false)
 
-const primaryItems = [
+const primaryItems = computed(() => [
   { path: '/', label: '首页' },
   { path: '/inspect', label: '智能检测' },
-  { path: '/pipes-counting', label: '型材计数' },
   { path: '/history', label: '检测历史' },
-  { path: '/dataset', label: '数据集' }
-]
+  ...(canViewDataset.value ? [{ path: '/dataset', label: '数据集' }] : [])
+])
 
 const secondaryItems = [
+  { path: '/pipes-counting', label: '型材计数' },
   { path: '/regulations', label: '法规库' },
   { path: '/multimodal-search', label: '多模态检索' },
   { path: '/knowledge-graph', label: '知识图谱' }
@@ -86,7 +86,7 @@ const handleLogout = async () => {
       </nav>
 
       <div class="header__actions">
-        <button class="header__mobile-button" type="button" :aria-expanded="mobileOpen" aria-label="打开导航" @click="mobileOpen = !mobileOpen">
+        <button class="header__mobile-button" type="button" :aria-expanded="mobileOpen" :aria-label="mobileOpen ? '关闭导航' : '打开导航'" @click="moreOpen = false; mobileOpen = !mobileOpen">
           <X v-if="mobileOpen" :size="20" />
           <Menu v-else :size="20" />
         </button>
@@ -114,7 +114,10 @@ const handleLogout = async () => {
     <nav v-if="mobileOpen" class="mobile-nav" aria-label="移动端导航">
       <div class="container mobile-nav__grid">
         <router-link v-for="item in primaryItems" :key="item.path" :to="item.path" :class="{ active: route.path === item.path }">{{ item.label }}</router-link>
-        <router-link v-for="item in secondaryItems" :key="item.path" :to="item.path" :class="{ active: route.path === item.path }">{{ item.label }}</router-link>
+        <button type="button" class="header__more-button" :aria-expanded="moreOpen" @click="moreOpen = !moreOpen">更多</button>
+        <template v-if="moreOpen">
+          <router-link v-for="item in secondaryItems" :key="item.path" :to="item.path" :class="{ active: route.path === item.path }">{{ item.label }}</router-link>
+        </template>
       </div>
     </nav>
   </header>

@@ -62,12 +62,29 @@ def require_configuration(settings: Settings) -> None:
         raise ComponentUnavailable(*missing)
 
 
-def _ready(model, name: str) -> bool:
+_last_ready = {}
+_timeouts = {}
+
+
+def _ready(model, name: str, *, display=False) -> bool | None:
     try:
-        return bool(model and model.is_ready())
+        ok = bool(model and model.is_ready())
     except Exception as exc:
         logger.warning("%s 预检失败: %s", name, type(exc).__name__)
-        return False
+        # 短暂超时只影响心跳展示。真正提交前的预检不放宽。
+        if display and (isinstance(getattr(exc, "reason", exc), TimeoutError) or "timeout" in type(exc).__name__.lower()):
+            with _lock:
+                _timeouts[name] = _timeouts.get(name, 0) + 1
+                if _timeouts[name] <= 2 and time.monotonic() - _last_ready.get(name, -1000) < 60:
+                    return None
+        ok = False
+    with _lock:
+        _timeouts.pop(name, None)
+        if ok:
+            _last_ready[name] = time.monotonic()
+        else:
+            _last_ready.pop(name, None)
+    return ok
 
 
 def probe_roles(local, review, shared: bool) -> dict[str, bool]:
@@ -77,12 +94,13 @@ def probe_roles(local, review, shared: bool) -> dict[str, bool]:
 
 
 def heartbeat(local, review, shared: bool) -> dict:
-    ready = probe_roles(local, review, shared)
+    first = _ready(local, LOCAL, display=True)
+    ready = {YOLO: detector_ready(), LOCAL: first, REVIEW: first if shared else _ready(review, REVIEW, display=True)}
     with _lock:
         recent = {role for role, until in _recent_errors.items() if until > time.monotonic()}
     models = []
     for i, (role, available) in enumerate(ready.items(), 1):
-        state = "ready" if available else "offline"
+        state = "busy" if available is None else ("ready" if available else "offline")
         if available and role in recent:
             state = "degraded"
         models.append({"id": i, "state": state})
@@ -95,10 +113,11 @@ def require_ready(local: Any, review: Any, shared: bool = False) -> None:
         raise ComponentUnavailable(*missing)
 
 
-def invoke_required(model: Any, messages: list, name: str = REVIEW) -> ModelResult:
+def invoke_required(model: Any, messages: list, name: str = REVIEW, *, response_format=None) -> ModelResult:
     # 预检通过后仍可能断线。向前端仅返回组件名，不暴露服务地址或上游响应。
     try:
-        result = model.invoke(messages)
+        options = {} if response_format is None else {"response_format": response_format}
+        result = model.invoke(messages, **options)
     except Exception as exc:
         logger.warning("%s 请求失败: %s", name, type(exc).__name__)
         if "arrearage" in str(exc).lower() or getattr(exc, "status_code", None) in (401, 403, 429):

@@ -32,7 +32,7 @@ def log_print(message):
 # ----------------------------------------------
 
 '''
-python attentionMap.py --image_path "/data/clj/data/imageNet/dataset/val/ILSVRC2012_val_00001590.JPEG" --output_dir ./attention_outputs --prompt "descirbe the background of the bus" --max_size 256 --aggregation mean
+python attentionMap.py --image_path "resources/examples/example1.jpg" --output_dir ./attention_outputs --prompt "descirbe the background of the bus" --max_size 256 --aggregation mean
 '''
 
 def load_model(model_path: str, device: str = "cuda"):
@@ -427,7 +427,7 @@ def create_attention_highlight(image: Image.Image, attention_map: np.ndarray,
 
 def main():
     parser = argparse.ArgumentParser(description='Qwen3-VL 注意力热力图可视化')
-    parser.add_argument('--model_path', type=str, default='/data/xyc/fire_hydrant/output_model',
+    parser.add_argument('--model_path', type=str, default='models/fire_hydrant',
                         help='模型路径')
     parser.add_argument('--image_path', type=str, required=True,
                         help='输入图片路径')

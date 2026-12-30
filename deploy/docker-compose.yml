@@ -6,7 +6,7 @@ services:
     environment:
       VLLM_API_BASE: "${VLLM_API_BASE}"
       VLLM_API_KEY: "${VLLM_API_KEY:-EMPTY}"
-      MODEL_NAME: "${MODEL_NAME:-/data/xyc/fire_hydrant/output_model}"
+      MODEL_NAME: "${MODEL_NAME:-/models/fire_hydrant}"
     ports:
       - "${BACKEND_PORT:-5000}:5000"
 

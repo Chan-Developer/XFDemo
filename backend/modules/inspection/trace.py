@@ -58,7 +58,7 @@ def build_trace_summary(raw_report: str, final_report: str, yolo_result: dict[st
         issues.append({"type": "qwen_corrected", "title": "QwenVL \u521d\u68c0\u88ab\u4e8c\u6b21\u590d\u6838\u4fee\u6b63", "detail": "\u521d\u68c0\u7ed3\u8bba\u6216\u6807\u7b7e\u4e0e\u6700\u7ec8\u590d\u6838\u7ed3\u679c\u4e0d\u4e00\u81f4\u3002"})
     final_internal_labels = [label for label in final_labels if label in INTERNAL_LABELS]
     if yolo_labels:
-        if (yolo_result or {}).get("modelType") == "component_presence":
+        if (yolo_result or {}).get("modelType") in ("component_presence", "appearance_presence"):
             contradicted_missing = [label for label in final_internal_labels if yolo_has_component_for_defect(label, yolo_labels)]
             if contradicted_missing:
                 issues.append({"type": "yolo_component_contradiction", "title": "YOLO \u7ec4\u4ef6\u68c0\u51fa\u4e0e\u7f3a\u5931\u7ed3\u8bba\u51b2\u7a81", "detail": "\u8be5\u7ec4\u4ef6\u5728 YOLO \u4e2d\u5df2\u88ab\u68c0\u51fa\uff0c\u9700\u8981\u91cd\u70b9\u590d\u6838\u662f\u5426\u4ecd\u80fd\u5224\u5b9a\u7f3a\u5931\u3002", "labels": contradicted_missing, "components": yolo_labels})
@@ -70,7 +70,7 @@ def build_trace_summary(raw_report: str, final_report: str, yolo_result: dict[st
         fallback_used = missing_equipment_fallback_labels(final_internal_labels, yolo_labels)
         if fallback_used:
             issues.append({"type": "vlm_fallback_used", "title": "\u5927\u6a21\u578b\u515c\u5e95\u5224\u65ad\u6c34\u5e26/\u6c34\u67aa\u7f3a\u5931", "detail": "YOLO \u672a\u68c0\u51fa\u6c34\u5e26/\u6c34\u67aa\u76f8\u5173\u6846\uff0c\u5df2\u7531\u4e8c\u6b21\u590d\u6838\u5927\u6a21\u578b\u6839\u636e\u539f\u56fe\u515c\u5e95\u5224\u65ad\u3002", "labels": fallback_used})
-        if (yolo_result or {}).get("modelType") != "component_presence":
+        if (yolo_result or {}).get("modelType") not in ("component_presence", "appearance_presence"):
             missed = [label for label in final_internal_labels if label not in yolo_labels and label not in fallback_used]
             if missed:
                 issues.append({"type": "yolo_possible_miss", "title": "\u6700\u7ec8\u9690\u60a3\u672a\u88ab YOLO \u68c0\u51fa", "detail": "YOLO \u5bf9\u8fd9\u4e9b\u6700\u7ec8\u6807\u7b7e\u6ca1\u6709\u7ed9\u51fa\u5019\u9009\u6846\uff0c\u53ef\u80fd\u9700\u8981\u8865\u6570\u636e\u6216\u8c03\u9608\u503c\u3002", "labels": missed})

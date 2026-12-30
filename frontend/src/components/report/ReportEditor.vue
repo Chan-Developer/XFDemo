@@ -1,103 +1,72 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
-import { Save, X } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { Check, RotateCcw, Save, X } from 'lucide-vue-next'
+import { visibleConclusion } from './observation'
+import { reviewLabels } from './review'
 import { verdictLabels } from './verdict'
+import ReportViewer from './ReportViewer.vue'
 
 const props = defineProps({
-  modelValue: {
-    type: Object,
-    required: true
-  },
-  modelDocument: {
-    type: Object,
-    required: true
-  },
-  baseRevisionId: {
-    type: String,
-    default: ''
-  },
-  saving: {
-    type: Boolean,
-    default: false
-  },
-  error: {
-    type: String,
-    default: ''
-  }
+  modelValue: { type: Object, required: true },
+  modelDocument: { type: Object, required: true },
+  baseRevisionId: { type: String, default: '' },
+  saving: Boolean,
+  error: { type: String, default: '' }
 })
-
 const emit = defineEmits(['save', 'cancel'])
-const draft = ref({})
-const reviewNote = ref('')
-const reviewNoteDirty = ref(false)
-
 const fieldLabels = {
-  conclusion: '结论说明',
-  regulations: '涉及法律法规',
-  recommendations: '整改建议'
+  verdict: '检测结论', conclusion: '结论说明', regulations: '涉及法律法规', recommendations: '整改建议'
 }
-
-const cloneDocument = (document) => JSON.parse(JSON.stringify(document || {}))
-
-watch(
-  () => props.modelValue,
-  (value) => {
-    draft.value = cloneDocument(value)
-    reviewNote.value = ''
-    reviewNoteDirty.value = false
-  },
-  { immediate: true, deep: true }
-)
-
-const changedFromModel = computed(() => {
-  const fields = ['verdict', 'conclusion', 'regulations', 'recommendations']
-  return fields.filter((field) => draft.value?.[field] !== props.modelDocument?.[field])
+const fields = Object.keys(fieldLabels)
+const editable = doc => Object.fromEntries(fields.map(key => [key, doc[key]]))
+const mode = ref('confirm')
+const draft = ref({ ...editable(props.modelValue), conclusion: visibleConclusion(props.modelValue) })
+const notes = ref({ confirm: '', correct: '', restore: '' })
+const restoring = computed(() => mode.value === 'restore')
+const corrected = computed(() => fields.some(key => props.modelValue[key] !== props.modelDocument[key]))
+const sourceLabel = computed(() => {
+  if (restoring.value) return '模型原稿'
+  if (!corrected.value) return ''
+  return props.modelValue.verdict === props.modelDocument.verdict ? reviewLabels.edited : reviewLabels.rejudged
 })
-
-const generatedReviewNote = computed(() => {
-  const fields = changedFromModel.value
-  if (!fields.length) return '人工复核后确认当前报告内容，无需修正。'
-  const sentences = []
-  if (fields.includes('verdict')) {
-    sentences.push(
-      `原模型结论为${verdictLabels[props.modelDocument?.verdict] || '无法判断'}，` +
-      `人工复核后修正为${verdictLabels[draft.value?.verdict] || '无法判断'}`
-    )
+const selected = computed(() => {
+  if (restoring.value) return editable(props.modelDocument)
+  if (mode.value === 'confirm') return editable(props.modelValue)
+  const doc = Object.fromEntries(fields.map(key => [key, draft.value[key].trim()]))
+  // 没有编辑正文时保留隐藏的原始依据；正文改回原稿时也还原对应的完整字段。
+  for (const source of [props.modelValue, props.modelDocument]) {
+    if (doc.conclusion === visibleConclusion(source)) {
+      doc.conclusion = source.conclusion
+      break
+    }
   }
-  const sections = fields.filter((field) => field !== 'verdict').map((field) => fieldLabels[field])
-  if (sections.length) {
-    sentences.push(`${sentences.length ? '同步修正' : '人工复核后修正'}${sections.join('、')}`)
-  }
-  return `${sentences.join('；')}。`
+  return doc
 })
-
-watch(
-  generatedReviewNote,
-  (value) => {
-    if (!reviewNoteDirty.value) reviewNote.value = value
-  },
-  { immediate: true }
-)
-
-const canSave = computed(() => (
-  !props.saving &&
-  draft.value?.verdict &&
-  String(draft.value?.conclusion || '').trim() &&
-  String(draft.value?.regulations || '').trim() &&
-  String(draft.value?.recommendations || '').trim() &&
-  String(reviewNote.value || '').trim()
-))
-
-const markReviewNoteDirty = () => {
-  reviewNoteDirty.value = true
-}
+const changes = computed(() => fields.filter(key => selected.value[key] !== props.modelValue[key]))
+const verdictChanged = computed(() => mode.value === 'correct' && changes.value.includes('verdict'))
+const checkedText = ref(false)
+const canSave = computed(() => {
+  if (props.saving) return false
+  if (mode.value === 'confirm') return true
+  if (restoring.value) return corrected.value
+  return changes.value.length > 0 && fields.every(key => draft.value[key].trim()) &&
+    (!verdictChanged.value || checkedText.value)
+})
+const summary = computed(() => {
+  if (mode.value === 'confirm') return '已复核，确认当前报告无误。'
+  if (restoring.value) return '已恢复模型原始报告。'
+  return changes.value.map(key => key === 'verdict'
+    ? '检测结论：' + verdictLabels[props.modelValue.verdict] + ' → ' + verdictLabels[selected.value.verdict]
+    : '修改' + fieldLabels[key]).join('；')
+})
 
 const save = () => {
   if (!canSave.value) return
   emit('save', {
     baseRevisionId: props.baseRevisionId,
-    document: cloneDocument(draft.value),
-    reviewNote: reviewNote.value.trim()
+    action: mode.value,
+    document: selected.value,
+    reviewNote: notes.value[mode.value].trim()
   })
 }
 </script>
@@ -105,61 +74,72 @@ const save = () => {
 <template>
   <form class="report-editor" @submit.prevent="save">
     <div class="report-editor__topline">
-      <div>
-        <h3>人工修订报告</h3>
-        <p>以模型报告为底稿修改，保存后会生成新的可追溯版本。</p>
-      </div>
-      <button class="report-editor__icon" type="button" title="取消修订" @click="emit('cancel')">
+      <h3>人工复核</h3>
+      <button class="report-editor__icon" type="button" title="取消复核" aria-label="取消复核"
+              :disabled="saving" @click="emit('cancel')">
         <X :size="20" />
       </button>
     </div>
-
-    <fieldset class="report-editor__field">
-      <legend>检测结论</legend>
-      <div class="report-editor__segments">
-        <label v-for="(label, value) in verdictLabels" :key="value">
-          <input v-model="draft.verdict" type="radio" :value="value" />
-          <span>{{ label }}</span>
-        </label>
+    <fieldset class="report-editor__field" :disabled="saving">
+      <legend>复核操作</legend>
+      <div class="report-editor__segments report-editor__modes">
+        <label><input v-model="mode" name="action" type="radio" value="confirm" /><span>确认当前报告</span></label>
+        <label><input v-model="mode" name="action" type="radio" value="correct" /><span>修订报告</span></label>
+        <label v-if="corrected"><input v-model="mode" name="action" type="radio" value="restore" /><span>恢复原稿</span></label>
       </div>
     </fieldset>
+    <ReportViewer v-if="mode !== 'correct'" class="report-editor__preview"
+                  :document="restoring ? modelDocument : modelValue" :review-status="sourceLabel" />
+    <fieldset v-else class="report-editor__fields" :disabled="saving" @input="checkedText = false">
+      <fieldset class="report-editor__field">
+        <legend>检测结论</legend>
+        <div class="report-editor__segments">
+          <label v-for="(label, value) in verdictLabels" :key="value">
+            <input v-model="draft.verdict" type="radio" name="verdict" :value="value" />
+            <span>{{ label }}</span>
+          </label>
+        </div>
+      </fieldset>
 
-    <label class="report-editor__field">
-      <span>结论说明</span>
-      <textarea v-model="draft.conclusion" rows="7" maxlength="6000"></textarea>
+      <label class="report-editor__field">
+        <span>结论说明</span>
+        <textarea v-model="draft.conclusion" rows="7" maxlength="6000"></textarea>
+      </label>
+
+      <label class="report-editor__field">
+        <span>涉及法律法规</span>
+        <textarea v-model="draft.regulations" rows="5" maxlength="6000"></textarea>
+      </label>
+
+      <label class="report-editor__field">
+        <span>整改建议</span>
+        <textarea v-model="draft.recommendations" rows="5" maxlength="6000"></textarea>
+      </label>
+    </fieldset>
+    <label v-if="verdictChanged" class="report-editor__check">
+      <input v-model="checkedText" type="checkbox" :disabled="saving" />
+      已核对说明和建议与新结论一致
     </label>
-
-    <label class="report-editor__field">
-      <span>涉及法律法规</span>
-      <textarea v-model="draft.regulations" rows="5" maxlength="6000"></textarea>
-    </label>
-
-    <label class="report-editor__field">
-      <span>整改建议</span>
-      <textarea v-model="draft.recommendations" rows="5" maxlength="6000"></textarea>
-    </label>
-
     <label class="report-editor__field report-editor__field--review">
-      <span>复核说明</span>
+      <span>复核说明（选填）</span>
       <textarea
-        v-model="reviewNote"
-        rows="3"
+        v-model="notes[mode]"
+        rows="2"
+        :disabled="saving"
         maxlength="2000"
-        placeholder="说明人工判断依据和主要修改内容"
-        @input="markReviewNoteDirty"
+        :placeholder="summary || '补充复核说明'"
       ></textarea>
-      <small>已根据模型原报告和当前修改自动生成，可继续补充。</small>
     </label>
 
-    <p v-if="error" class="report-editor__error">{{ error }}</p>
+    <p v-if="error" role="alert" class="report-editor__error">{{ error }}</p>
 
     <div class="report-editor__actions">
-      <button type="button" class="report-editor__button report-editor__button--secondary" @click="emit('cancel')">
+      <button type="button" class="report-editor__button report-editor__button--secondary" :disabled="saving" @click="emit('cancel')">
         取消
       </button>
       <button type="submit" class="report-editor__button report-editor__button--primary" :disabled="!canSave">
-        <Save :size="18" />
-        {{ saving ? '保存中...' : '保存修订' }}
+        <component :is="mode === 'confirm' ? Check : restoring ? RotateCcw : Save" :size="18" />
+        {{ saving ? '保存中...' : mode === 'confirm' ? '确认无误' : restoring ? '确认恢复' : '保存修订' }}
       </button>
     </div>
   </form>
@@ -188,10 +168,21 @@ const save = () => {
   letter-spacing: 0;
 }
 
-.report-editor__topline p {
-  margin: 6px 0 0;
-  color: #777b82;
+.report-editor__preview,
+.report-editor__check {
+  margin-bottom: 18px;
+}
+.report-editor__check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 14px;
+}
+.report-editor__fields {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
 }
 
 .report-editor__icon {
@@ -276,20 +267,24 @@ const save = () => {
 }
 
 .report-editor__segments input:checked + span {
-  background: #ef3b39;
+  background: #b53430;
   color: #fff;
   font-weight: 650;
+}
+.report-editor__segments input:focus-visible + span {
+  outline: 2px solid #325579;
+}
+.report-editor__segments.report-editor__modes {
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+}
+.report-editor__modes span {
+  padding: 0 3px;
+  text-align: center;
 }
 
 .report-editor__field--review {
   padding-top: 20px;
   border-top: 1px solid #e2e3e6;
-}
-
-.report-editor__field small {
-  display: block;
-  margin-top: 7px;
-  color: #858991;
 }
 
 .report-editor__error {

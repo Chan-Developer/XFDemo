@@ -13,14 +13,14 @@ from backend.modules.inspection.labels import BRANCH_LABELS, APPEARANCE_LABELS, 
 from backend.modules.inspection.evidence_gate import render_evidence, review_image_evidence, validate_evidence
 from backend.modules.inspection.image_evidence import image_review_content, normalized_box, conflicting_facility_evidence
 from backend.modules.inspection.intent import resolve_intent, secondary_subject
-from backend.modules.inspection.facility_checks import EXTENDED_TYPES, EXTENDED_LABELS, PIN, STATE_CUES, WIRING
+from backend.modules.inspection.facility_checks import EXTENDED_TYPES, EXTENDED_LABELS, PIN, SEQUENCER, STATE_CUES, WIRING
 from backend.modules.inspection.output_formatter import format_public_report
 
 
 MISSING = "室内消火栓无消防水枪"
 PRESSURE = "灭火器压力指示异常"
 RUST = "室内消火栓箱锈蚀"
-BODY, ACCESS, DAMAGE, MARK = BRANCH_LABELS["outdoor_hydrant"]
+BODY, ACCESS, DAMAGE, MARK, BURIED = BRANCH_LABELS["outdoor_hydrant"]
 
 
 def observation(**kwargs):
@@ -426,10 +426,11 @@ def test_extended_facility_enters_assessment_not_description(branch, monkeypatch
     assert state["report"].startswith("一、检测结论：无法判断")
     assert "未开展合规判定" not in state["report"]
     evidence = state["trace"]["stages"][-1]["evidenceReview"]
-    assert set(evidence["uncertain"]) == set(EXTENDED_LABELS[branch])
+    # 无检测框时，不对未知扇数的门发起双扇顺序器检查。
+    assert set(evidence["uncertain"]) == set(EXTENDED_LABELS[branch]) - {SEQUENCER}
     # 供水采用带部位、读数和定位约束的专项判据，不套通用正反关键词。
     validators = RULES if branch == "water_supply" else STATE_CUES
-    assert set(EXTENDED_LABELS[branch]) <= validators.keys()
+    assert set(EXTENDED_LABELS[branch]) <= validators.keys() | {SEQUENCER}
 
 
 @pytest.mark.parametrize("text,state,verdict", [

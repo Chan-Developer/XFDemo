@@ -18,9 +18,9 @@ Useful debug usage:
 from __future__ import annotations
 
 '''
-python3 /data/clj/Project/XFDemo/tools/training/qwen25vl/build_qwen25vl_dataset.py --run-name baseline_qwen25vl
+python3 tools/training/qwen25vl/build_qwen25vl_dataset.py --run-name baseline_qwen25vl
 
-python3 /data/clj/Project/XFDemo/tools/training/qwen25vl/build_qwen25vl_dataset.py \
+python3 tools/training/qwen25vl/build_qwen25vl_dataset.py \
     --run-name baseline_qwen25vl \
     --vllm-api-base http://127.0.0.1:你的端口/v1 \
     --model-name 你的模型名
@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-DEFAULT_INPUT_ROOT = Path("/data/clj/data/XFData/室内消火栓")
+DEFAULT_INPUT_ROOT = Path(__file__).resolve().parents[3] / "data" / "XFData" / "室内消火栓"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "output" / "training" / "qwen25vl"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
